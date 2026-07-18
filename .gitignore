@@ -1,9 +1,14 @@
 .DS_Store
+.vscode/
 .env
 .env.local
 .env.*
 !.env.example
 *.log
+*.pem
+*.key
+credentials*.json
+*.zip
 
 # Python
 __pycache__/
@@ -23,3 +28,9 @@ data/*.duckdb
 data/*.duckdb.wal
 uploads/*
 !uploads/.gitkeep
+
+# Local datasets and working copies
+/Uebungsdaten Muster Verpackungen/
+/Ui integration  /
+/cognee_brain/
+*fraud in to dataset .md
