@@ -124,7 +124,84 @@ def _safe_vendor_profiles(
         [dossier_id, dossier_id, dossier_id],
     ).fetchall()
 
+    customer_rows = connection.execute(
+        """
+        WITH activity AS (
+            SELECT customer_id, count(*) AS entry_count,
+                   coalesce(sum(CASE WHEN amount_eur > 0 THEN amount_eur ELSE 0 END), 0)
+                       AS total_invoiced_eur,
+                   max(booking_date) AS last_booking_date,
+                   list(source_id ORDER BY booking_date DESC, source_id) AS source_ids
+            FROM customer_ledger_entries
+            WHERE dossier_id = ?
+            GROUP BY customer_id
+        )
+        SELECT c.customer_id, c.customer_name, c.source_id,
+               coalesce(a.entry_count, 0), coalesce(a.total_invoiced_eur, 0),
+               a.last_booking_date, a.source_ids
+        FROM customers c
+        LEFT JOIN activity a ON a.customer_id = c.customer_id
+        WHERE c.dossier_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM candidates x
+              WHERE x.dossier_id = c.dossier_id
+                AND x.entity_type = 'customer'
+                AND x.entity_id = c.customer_id
+          )
+        ORDER BY c.customer_name, c.customer_id
+        """,
+        [dossier_id, dossier_id],
+    ).fetchall()
+
     profiles: list[Candidate] = []
+    for row in customer_rows:
+        (
+            customer_id,
+            customer_name,
+            customer_source_id,
+            entry_count,
+            total_invoiced_eur,
+            last_booking_date,
+            entry_sources,
+        ) = row
+        elevated = entry_count >= 10 or total_invoiced_eur >= 100_000
+        risk = "MEDIUM" if elevated else "LOW"
+        profiles.append(
+            Candidate(
+                candidate_id=f"profile:customer:{customer_id}",
+                dossier_id=dossier_id,
+                detector="profile_screening",
+                title=(
+                    f"Elevated activity without a hard signal: {customer_name or customer_id}"
+                    if elevated
+                    else f"Control-cleared profile: {customer_name or customer_id}"
+                ),
+                status="MONITORING" if elevated else "CLEARED",
+                risk=risk,
+                entity_type="customer",
+                entity_id=customer_id,
+                event_date=last_booking_date,
+                rule_ids=(
+                    ["ELEVATED_ACTIVITY", "NO_HARD_CONTROL_BREACH"]
+                    if elevated
+                    else ["NO_MATERIAL_DETECTOR_SIGNAL", "CONTROL_SCREENING_PASSED"]
+                ),
+                evidence_ids=list(
+                    dict.fromkeys([customer_source_id, *(entry_sources or [])])
+                )[:40],
+                calculated_values={
+                    "entry_count": entry_count,
+                    "total_eur": float(total_invoiced_eur),
+                    "profile_basis": (
+                        "Elevated volume; no hard detector match"
+                        if elevated
+                        else "No material detector match"
+                    ),
+                },
+                created_at=created_at,
+            )
+        )
+
     for row in rows:
         (
             vendor_id,
@@ -190,7 +267,7 @@ def _candidate_dossier_id(connection, candidate_id: str) -> str | None:
     ).fetchone()
     if row is not None:
         return row[0]
-    if not candidate_id.startswith("profile:vendor:"):
+    if not candidate_id.startswith(("profile:vendor:", "profile:customer:")):
         return None
     dossier_row = connection.execute(
         "SELECT dossier_id FROM dossiers ORDER BY created_at DESC LIMIT 1"
@@ -502,7 +579,7 @@ def candidate_detail(candidate_id: str) -> CandidateDetail:
             WHERE p.source_id IN (SELECT unnest(?::VARCHAR[]))
             ORDER BY p.payment_date, p.amount_eur DESC
             """,
-            [[source_id for source_id in candidate.evidence_ids if source_id.startswith("gl:")]],
+            [candidate.evidence_ids],
         ).fetchall()
         payments = [
             PaymentItem(

@@ -178,7 +178,50 @@ CREATE TABLE IF NOT EXISTS gl_lines (
     document_number VARCHAR,
     reference VARCHAR,
     user_id VARCHAR,
+    entry_number VARCHAR,
+    entry_date DATE,
+    entry_time TIME,
+    is_locked BOOLEAN,
     source_id VARCHAR NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS customers (
+    dossier_id VARCHAR NOT NULL,
+    customer_id VARCHAR NOT NULL,
+    customer_name VARCHAR NOT NULL,
+    vat_id VARCHAR,
+    source_id VARCHAR NOT NULL,
+    PRIMARY KEY(dossier_id, customer_id)
+);
+
+CREATE TABLE IF NOT EXISTS customer_ledger_entries (
+    entry_id VARCHAR PRIMARY KEY,
+    dossier_id VARCHAR NOT NULL,
+    customer_id VARCHAR NOT NULL,
+    document_number VARCHAR,
+    booking_date DATE NOT NULL,
+    entry_text VARCHAR,
+    amount_eur DECIMAL(18,2) NOT NULL,
+    currency VARCHAR NOT NULL,
+    entry_type VARCHAR,
+    settled_document VARCHAR,
+    source_id VARCHAR NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS journal_releases (
+    dossier_id VARCHAR NOT NULL,
+    entry_number VARCHAR NOT NULL,
+    journal_name VARCHAR,
+    line_count INTEGER,
+    total_abs_eur DECIMAL(18,2),
+    created_by VARCHAR,
+    entered_date DATE,
+    entered_time TIME,
+    approved_by VARCHAR,
+    approval_date DATE,
+    status VARCHAR,
+    source_id VARCHAR NOT NULL,
+    PRIMARY KEY(dossier_id, entry_number)
 );
 
 CREATE TABLE IF NOT EXISTS control_rules (
@@ -231,6 +274,15 @@ def _database_path() -> Path:
     return path
 
 
+# Columns added after the first release; bring existing database files up to date.
+MIGRATIONS = (
+    "ALTER TABLE gl_lines ADD COLUMN IF NOT EXISTS entry_number VARCHAR",
+    "ALTER TABLE gl_lines ADD COLUMN IF NOT EXISTS entry_date DATE",
+    "ALTER TABLE gl_lines ADD COLUMN IF NOT EXISTS entry_time TIME",
+    "ALTER TABLE gl_lines ADD COLUMN IF NOT EXISTS is_locked BOOLEAN",
+)
+
+
 def initialize_database() -> None:
     path = _database_path().resolve()
     with WRITE_LOCK:
@@ -238,6 +290,8 @@ def initialize_database() -> None:
             return
         with duckdb.connect(str(path)) as connection:
             connection.execute(SCHEMA_SQL)
+            for migration in MIGRATIONS:
+                connection.execute(migration)
         _INITIALIZED_PATHS.add(path)
 
 

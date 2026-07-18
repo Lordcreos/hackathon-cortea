@@ -11,7 +11,11 @@ def _connection():
     connection.execute(SCHEMA_SQL)
     connection.execute(
         """
-        INSERT INTO gl_lines VALUES (
+        INSERT INTO gl_lines (
+            line_id, dossier_id, account, period, booking_type, is_credit,
+            amount_eur, currency, entry_text, booking_date, document_number,
+            reference, user_id, source_id
+        ) VALUES (
             'gl:1', 'test', '400000', 'Periode 12', 'Kreditorenrechnung', FALSE,
             5000, 'EUR', 'Normalbuchung', DATE '2025-12-31', 'DOC-X', NULL, 'U-2', 'gl:1'
         )
@@ -63,7 +67,11 @@ def test_skips_individually_accrued_invoice():
     )
     connection.execute(
         """
-        INSERT INTO gl_lines VALUES (
+        INSERT INTO gl_lines (
+            line_id, dossier_id, account, period, booking_type, is_credit,
+            amount_eur, currency, entry_text, booking_date, document_number,
+            reference, user_id, source_id
+        ) VALUES (
             'gl:2', 'test', '677000', 'Periode 12', 'Erstellte Journale', FALSE,
             15000, 'EUR', 'Rückstellung offene Rechnung Dez', DATE '2025-12-31',
             'GJ-1', NULL, 'U-2', 'gl:2'

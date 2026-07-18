@@ -43,6 +43,8 @@ def client(tmp_path, monkeypatch):
                   ('safe:2', 'test', 'doc-1', 'Sachkonten/S.txt', 'txt', NULL, NULL,
                    NULL, NULL, 1, NULL, 'payment line', 'hash-1'),
                   ('safe:3', 'test', 'doc-1', 'Sachkonten/S.txt', 'txt', NULL, NULL,
+                   NULL, NULL, 1, NULL, 'payment line', 'hash-1'),
+                  ('safe:customer', 'test', 'doc-1', 'Sachkonten/S.txt', 'txt', NULL, NULL,
                    NULL, NULL, 1, NULL, 'payment line', 'hash-1')
                 """
             )
@@ -66,6 +68,13 @@ def client(tmp_path, monkeypatch):
                 INSERT INTO vendor_ledger_entries VALUES (
                     'vl:1', 'test', 'V-1', 'INV-1', DATE '2025-10-01',
                     'Invoice', -9000, 'EUR', 'vl:1'
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO customers VALUES (
+                    'test', 'C-1', 'Safe Customer', NULL, 'safe:customer'
                 )
                 """
             )
@@ -130,11 +139,21 @@ def test_review_profiles_include_cleared_and_monitored_entities(client):
     risks = {profile["candidate_id"]: profile["risk"] for profile in profiles}
     assert risks["profile:vendor:V-2"] == "LOW"
     assert risks["profile:vendor:V-3"] == "MEDIUM"
+    assert risks["profile:customer:C-1"] == "LOW"
 
     detail = client.get("/api/candidates/profile%3Avendor%3AV-2")
     assert detail.status_code == 200
     assert detail.json()["status"] == "CLEARED"
     assert detail.json()["evidence"][0]["source_id"] == "safe:2"
+
+    customer_detail = client.get("/api/candidates/profile%3Acustomer%3AC-1")
+    assert customer_detail.status_code == 200
+    assert customer_detail.json()["entity_type"] == "customer"
+    assert customer_detail.json()["evidence"][0]["source_id"] == "safe:customer"
+
+    monitored_detail = client.get("/api/candidates/profile%3Avendor%3AV-3")
+    assert monitored_detail.status_code == 200
+    assert monitored_detail.json()["payments"][0]["payment_id"] == "pay-safe-3"
 
 
 def test_safe_profile_resolves_to_current_dossier_for_chat(client):
@@ -142,6 +161,7 @@ def test_safe_profile_resolves_to_current_dossier_for_chat(client):
 
     with database_connection(read_only=True) as connection:
         assert _candidate_dossier_id(connection, "profile:vendor:V-2") == "test"
+        assert _candidate_dossier_id(connection, "profile:customer:C-1") == "test"
         assert _candidate_dossier_id(connection, "profile:vendor:missing") is None
 
 
