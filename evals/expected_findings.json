@@ -1,0 +1,10 @@
+{
+  "usage": "Evaluation only. Never provide this file to investigator agents.",
+  "findings": [
+    {"id": "F1", "category": "fictitious_vendor", "expected_status": "CORROBORATED"},
+    {"id": "F2", "category": "questionable_capitalization", "expected_status": "CORROBORATED"},
+    {"id": "F3", "category": "cutoff", "expected_status": "CORROBORATED"},
+    {"id": "F4", "category": "payment_splitting", "expected_status": "CORROBORATED"}
+  ]
+}
+

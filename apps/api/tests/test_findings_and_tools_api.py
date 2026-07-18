@@ -1,0 +1,126 @@
+import pytest
+from fastapi.testclient import TestClient
+
+import app.config as config
+from app.database import database_connection
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUDIT_DB_PATH", str(tmp_path / "audit.duckdb"))
+    config.get_settings.cache_clear()
+    from app.main import app as fastapi_app
+
+    with TestClient(fastapi_app) as test_client:
+        with database_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO dossiers (dossier_id, name, source_path)
+                VALUES ('test', 'Test', '/tmp')
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO candidates VALUES (
+                    'cand-1', 'test', 'payment_splitting', 'Split payments', 'NEW',
+                    'HIGH', 'vendor', 'V-1', DATE '2025-10-14',
+                    '["SAME_VENDOR_AND_DATE"]', '["gl:1", "policy:1"]',
+                    '{"total_eur": 29400.0}', current_timestamp
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO source_locations VALUES
+                  ('gl:1', 'test', 'doc-1', 'Sachkonten/S.txt', 'txt', NULL, NULL,
+                   NULL, NULL, 20, NULL, 'payment line', 'hash-1'),
+                  ('policy:1', 'test', 'doc-2', 'Begleitdokumente/P.docx', 'docx', NULL,
+                   NULL, NULL, NULL, NULL, 3, 'policy paragraph', 'hash-2')
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO vendor_ledger_entries VALUES (
+                    'vl:1', 'test', 'V-1', 'INV-1', DATE '2025-10-01',
+                    'Invoice', -9000, 'EUR', 'vl:1'
+                )
+                """
+            )
+        yield test_client
+    config.get_settings.cache_clear()
+
+
+def test_run_audit_test_unknown_name_lists_valid_tests(client):
+    response = client.post(
+        "/api/tools/run_audit_test",
+        json={"test_name": "drop_tables", "dossier_id": "test", "parameters": {}},
+    )
+    assert response.status_code == 400
+    assert "vendor_profile" in response.json()["detail"]
+
+
+def test_run_audit_test_vendor_activity_includes_source_ids(client):
+    response = client.post(
+        "/api/tools/run_audit_test",
+        json={
+            "test_name": "vendor_activity",
+            "dossier_id": "test",
+            "parameters": {"vendor_id": "V-1"},
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["row_count"] == 1
+    assert payload["rows"][0]["source_id"] == "vl:1"
+
+
+def test_tool_candidate_and_source(client):
+    candidate = client.get("/api/tools/candidates/cand-1")
+    assert candidate.status_code == 200
+    assert candidate.json()["evidence_ids"] == ["gl:1", "policy:1"]
+
+    source = client.get("/api/tools/sources/gl:1")
+    assert source.status_code == 200
+    assert source.json()["passage"] == "payment line"
+
+
+def _draft(**overrides):
+    draft = {
+        "candidate_id": "cand-1",
+        "title": "Split payments to V-1",
+        "status": "CORROBORATED",
+        "risk": "HIGH",
+        "explanation": "Multiple same-day payments below the threshold.",
+        "cash_effect_eur": "29400",
+        "evidence_ids": ["gl:1", "policy:1"],
+        "innocent_explanations": ["Batch processing of unrelated invoices"],
+        "missing_evidence": ["Payment run configuration"],
+    }
+    draft.update(overrides)
+    return draft
+
+
+def test_post_finding_passes_guardrail_and_updates_candidate(client):
+    response = client.post("/api/findings", json=_draft())
+    assert response.status_code == 200
+    finding = response.json()
+    assert finding["finding_id"]
+
+    candidate = client.get("/api/tools/candidates/cand-1")
+    assert candidate.json()["status"] == "PROMOTED"
+
+    listed = client.get("/api/findings")
+    assert listed.status_code == 200
+    assert len(listed.json()) == 1
+
+
+def test_post_finding_rejected_without_innocent_explanations(client):
+    response = client.post("/api/findings", json=_draft(innocent_explanations=[]))
+    assert response.status_code == 422
+    assert "innocent" in response.json()["detail"].lower()
+
+
+def test_post_finding_rejected_with_unknown_evidence(client):
+    response = client.post("/api/findings", json=_draft(evidence_ids=["gl:1", "fake:9"]))
+    assert response.status_code == 422
+    assert "fake:9" in response.json()["detail"]

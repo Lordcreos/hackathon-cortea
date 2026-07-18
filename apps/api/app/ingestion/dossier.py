@@ -1,0 +1,852 @@
+import csv
+import hashlib
+import json
+import re
+from collections.abc import Callable
+from datetime import datetime
+from decimal import Decimal
+from fnmatch import fnmatch
+from pathlib import Path
+from zipfile import ZipFile
+
+import duckdb
+import pyarrow as pa
+from openpyxl import load_workbook
+
+from app.detectors.cutoff import detect_cutoff
+from app.detectors.fictitious_vendor import detect_fictitious_vendor
+from app.detectors.payment_splitting import detect_payment_splitting
+from app.detectors.questionable_capitalization import detect_questionable_capitalization
+
+
+SUPPORTED_SUFFIXES = {".txt", ".csv", ".xlsx", ".pdf", ".docx", ".xml"}
+ProgressCallback = Callable[[str, int, str, dict[str, int]], None]
+
+
+def _noop_progress(_: str, __: int, ___: str, ____: dict[str, int]) -> None:
+    pass
+
+
+def _bulk_insert(
+    connection: duckdb.DuckDBPyConnection,
+    temp_name: str,
+    table_name: str,
+    columns: list[str],
+    rows: list[list[object]],
+) -> None:
+    if not rows:
+        return
+    arrow_table = pa.table(
+        {column: [row[index] for row in rows] for index, column in enumerate(columns)}
+    )
+    connection.register(temp_name, arrow_table)
+    try:
+        column_list = ", ".join(columns)
+        connection.execute(
+            f"INSERT OR REPLACE INTO {table_name} ({column_list}) "
+            f"SELECT {column_list} FROM {temp_name}"
+        )
+    finally:
+        connection.unregister(temp_name)
+
+
+def dossier_fingerprint(root: Path) -> str:
+    """Stable content key used to avoid rebuilding an unchanged dossier."""
+    digest = hashlib.sha256()
+    paths = sorted(
+        path for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
+    )
+    for path in paths:
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(path.stat().st_size).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(_sha256(path).encode("ascii"))
+    return digest.hexdigest()
+
+
+def _decode_text(path: Path) -> str:
+    raw = path.read_bytes()
+    for encoding in ("utf-8-sig", "utf-8", "iso-8859-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"Unable to decode {path}")
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file_handle:
+        for chunk in iter(lambda: file_handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _decimal(value: str) -> Decimal:
+    normalized = value.strip().replace(".", "").replace(",", ".")
+    return Decimal(normalized or "0")
+
+
+def _date(value: str):
+    return datetime.strptime(value.strip(), "%d.%m.%Y").date()
+
+
+def _find_file(root: Path, pattern: str) -> Path | None:
+    matches = sorted(
+        path
+        for path in root.rglob("*")
+        if path.is_file() and fnmatch(path.name.lower(), pattern)
+    )
+    return matches[0] if matches else None
+
+
+def _register_document(
+    connection: duckdb.DuckDBPyConnection,
+    dossier_id: str,
+    root: Path,
+    path: Path,
+) -> tuple[str, str, str]:
+    relative_path = path.relative_to(root).as_posix()
+    file_hash = _sha256(path)
+    document_id = f"{dossier_id}:{relative_path}"
+    source_type = path.suffix.lower().lstrip(".")
+    connection.execute(
+        """
+        INSERT INTO source_documents (
+            document_id, dossier_id, source_file, source_type, file_hash, size_bytes
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (document_id) DO UPDATE SET
+            dossier_id = excluded.dossier_id,
+            source_file = excluded.source_file,
+            source_type = excluded.source_type,
+            file_hash = excluded.file_hash,
+            size_bytes = excluded.size_bytes
+        """,
+        [document_id, dossier_id, relative_path, source_type, file_hash, path.stat().st_size],
+    )
+    return document_id, file_hash, relative_path
+
+
+def _insert_source_line(
+    connection: duckdb.DuckDBPyConnection,
+    dossier_id: str,
+    source_id: str,
+    document_id: str,
+    relative_path: str,
+    source_type: str,
+    line_number: int,
+    passage: str,
+    file_hash: str,
+) -> None:
+    connection.execute(
+        """
+        INSERT OR REPLACE INTO source_locations (
+            source_id, dossier_id, document_id, source_file, source_type,
+            line_number, passage, file_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            source_id,
+            dossier_id,
+            document_id,
+            relative_path,
+            source_type,
+            line_number,
+            passage,
+            file_hash,
+        ],
+    )
+
+
+def _ingest_vendors(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "lieferanten.txt")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    loaded = 0
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";", quotechar='"'))
+        if len(columns) < 7:
+            continue
+        vendor_id, vat_id, vendor_name = columns[0], columns[1], columns[6]
+        source_id = f"vendor:{vendor_id}"
+        _insert_source_line(
+            connection, dossier_id, source_id, document_id, relative_path,
+            "txt", line_number, raw_line, file_hash,
+        )
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO vendors (
+                dossier_id, vendor_id, vendor_name, vat_id, source_id
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            [dossier_id, vendor_id, vendor_name, vat_id or None, source_id],
+        )
+        loaded += 1
+    return loaded
+
+
+def _ingest_payments(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "sachkontobuchungen.txt")
+    if path is None:
+        return 0
+    _register_document(connection, dossier_id, root, path)
+    vendor_ids = {
+        row[0]
+        for row in connection.execute(
+            "SELECT vendor_id FROM vendors WHERE dossier_id = ?", [dossier_id]
+        ).fetchall()
+    }
+    rows = []
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";", quotechar='"'))
+        if len(columns) != 24:
+            continue
+
+        account = columns[0]
+        booking_type = columns[4]
+        is_credit = columns[6]
+        if booking_type != "Zahlung" or "-" not in account or is_credit != "Nein":
+            continue
+
+        vendor_id = account.split("-", 1)[1]
+        if vendor_id not in vendor_ids:
+            continue
+        source_id = f"gl:{line_number}"
+        reference = columns[19] or columns[14] or None
+
+        rows.append(
+            [
+                source_id,
+                dossier_id,
+                vendor_id,
+                _date(columns[11]),
+                _decimal(columns[7]),
+                columns[8],
+                reference,
+                columns[12] or None,
+                columns[20] or None,
+                columns[22] or None,
+                source_id,
+            ]
+        )
+    _bulk_insert(
+        connection,
+        "_payment_import",
+        "payments",
+        [
+            "payment_id", "dossier_id", "vendor_id", "payment_date", "amount_eur",
+            "currency", "reference", "document_number", "user_id", "entry_time", "source_id",
+        ],
+        rows,
+    )
+    return len(rows)
+
+
+def _ingest_vendor_ledger(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "lieferantenbuchungen.txt")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    source_rows = []
+    ledger_rows = []
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";", quotechar='"'))
+        if len(columns) < 9:
+            continue
+        source_id = f"vl:{line_number}"
+        source_rows.append(
+            [
+                source_id, dossier_id, document_id, relative_path, "txt",
+                line_number, raw_line, file_hash,
+            ]
+        )
+        ledger_rows.append(
+            [
+                source_id,
+                dossier_id,
+                columns[0],
+                columns[1] or None,
+                _date(columns[2]),
+                columns[5] or None,
+                _decimal(columns[6]),
+                columns[7],
+                source_id,
+            ]
+        )
+    _bulk_insert(
+        connection,
+        "_vendor_ledger_source_import",
+        "source_locations",
+        [
+            "source_id", "dossier_id", "document_id", "source_file",
+            "source_type", "line_number", "passage", "file_hash",
+        ],
+        source_rows,
+    )
+    _bulk_insert(
+        connection,
+        "_vendor_ledger_import",
+        "vendor_ledger_entries",
+        [
+            "entry_id", "dossier_id", "vendor_id", "document_number", "booking_date",
+            "entry_text", "amount_eur", "currency", "source_id",
+        ],
+        ledger_rows,
+    )
+    return len(ledger_rows)
+
+
+def _ingest_goods_receipts(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "wareneingangsliste*.csv")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    source_rows = []
+    receipt_rows = []
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if line_number == 1 or not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";"))
+        if len(columns) < 7:
+            continue
+        source_id = f"we:{line_number}"
+        source_rows.append(
+            [
+                source_id, dossier_id, document_id, relative_path, "csv",
+                line_number, raw_line, file_hash,
+            ]
+        )
+        receipt_rows.append(
+            [
+                source_id,
+                dossier_id,
+                columns[0],
+                _date(columns[1]),
+                columns[2] or None,
+                columns[3],
+                columns[4] or None,
+                _decimal(columns[5]),
+                columns[6] or None,
+                source_id,
+            ]
+        )
+    _bulk_insert(
+        connection,
+        "_receipt_source_import",
+        "source_locations",
+        [
+            "source_id", "dossier_id", "document_id", "source_file",
+            "source_type", "line_number", "passage", "file_hash",
+        ],
+        source_rows,
+    )
+    _bulk_insert(
+        connection,
+        "_receipt_import",
+        "goods_receipts",
+        [
+            "receipt_id", "dossier_id", "receipt_number", "receipt_date",
+            "invoice_number", "vendor_id", "vendor_name", "amount_eur", "note", "source_id",
+        ],
+        receipt_rows,
+    )
+    return len(receipt_rows)
+
+
+def _ingest_master_data_changes(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "stammdatenaenderungen*.csv")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    loaded = 0
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if line_number == 1 or not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";"))
+        if len(columns) < 10:
+            continue
+        source_id = f"mdc:{line_number}"
+        _insert_source_line(
+            connection, dossier_id, source_id, document_id, relative_path,
+            "csv", line_number, raw_line, file_hash,
+        )
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO master_data_changes (
+                change_id, dossier_id, change_date, record_type, account_id, account_name,
+                field, old_value, new_value, changed_by, approved_by, approved, source_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                source_id,
+                dossier_id,
+                _date(columns[0]),
+                columns[1],
+                columns[2],
+                columns[3] or None,
+                columns[4],
+                columns[5] or None,
+                columns[6] or None,
+                columns[7] or None,
+                columns[8] or None,
+                columns[9].strip().lower() in {"ja", "yes", "true"},
+                source_id,
+            ],
+        )
+        loaded += 1
+    return loaded
+
+
+def _ingest_user_permissions(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "berechtigungsauswertung*.xlsx")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    sheet = workbook.worksheets[0]
+    loaded = 0
+    header_row = None
+    for row in sheet.iter_rows():
+        values = [str(cell.value).strip() if cell.value is not None else "" for cell in row]
+        if header_row is None:
+            if values and values[0].lower() in {"benutzer", "user"}:
+                header_row = row[0].row
+            continue
+        if not values[0]:
+            continue
+        row_number = row[0].row
+        source_id = f"perm:{values[0]}"
+        passage = " | ".join(value for value in values if value)
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO source_locations (
+                source_id, dossier_id, document_id, source_file, source_type,
+                sheet, cell, row_number, passage, file_hash
+            ) VALUES (?, ?, ?, ?, 'xlsx', ?, ?, ?, ?, ?)
+            """,
+            [
+                source_id,
+                dossier_id,
+                document_id,
+                relative_path,
+                sheet.title,
+                f"A{row_number}",
+                row_number,
+                passage,
+                file_hash,
+            ],
+        )
+
+        def flag(index: int) -> bool:
+            return bool(values[index].strip()) if index < len(values) else False
+
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO user_permissions (
+                dossier_id, user_id, department, can_post, can_release_journal,
+                can_run_payments, can_create_vendor, can_manage_periods,
+                is_sysadmin, is_management, note, source_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                dossier_id,
+                values[0],
+                values[1] or None,
+                flag(2),
+                flag(3),
+                flag(4),
+                flag(5),
+                flag(6),
+                flag(7),
+                flag(8),
+                values[9] or None if len(values) > 9 else None,
+                source_id,
+            ],
+        )
+        loaded += 1
+    workbook.close()
+    return loaded
+
+
+def _ingest_assets(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "anlagen.txt")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    loaded = 0
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";", quotechar='"'))
+        if len(columns) < 4:
+            continue
+        source_id = f"asset:{columns[0]}"
+        _insert_source_line(
+            connection, dossier_id, source_id, document_id, relative_path,
+            "txt", line_number, raw_line, file_hash,
+        )
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO assets (
+                dossier_id, asset_id, asset_name, asset_class, asset_type, status, source_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                dossier_id,
+                columns[0],
+                columns[1],
+                columns[2] or None,
+                columns[3] or None,
+                columns[8] if len(columns) > 8 else None,
+                source_id,
+            ],
+        )
+        loaded += 1
+    return loaded
+
+
+def _ingest_asset_bookings(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "anlagenbuchungen.txt")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    loaded = 0
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";", quotechar='"'))
+        if len(columns) < 9:
+            continue
+        source_id = f"ab:{line_number}"
+        _insert_source_line(
+            connection, dossier_id, source_id, document_id, relative_path,
+            "txt", line_number, raw_line, file_hash,
+        )
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO asset_bookings (
+                booking_id, dossier_id, asset_or_class, booking_date, document_number,
+                amount_eur, booking_type, asset_class, source_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                source_id,
+                dossier_id,
+                columns[0],
+                _date(columns[1]),
+                columns[2] or None,
+                _decimal(columns[3]),
+                columns[6] or None,
+                columns[8] or None,
+                source_id,
+            ],
+        )
+        loaded += 1
+    return loaded
+
+
+def _ingest_subsequent_invoices(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "fakturajournal*kreditoren*.csv") or _find_file(
+        root, "fakturajournal*.csv"
+    )
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    loaded = 0
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if line_number == 1 or not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";"))
+        if len(columns) < 9:
+            continue
+        source_id = f"fj:{line_number}"
+        _insert_source_line(
+            connection, dossier_id, source_id, document_id, relative_path,
+            "csv", line_number, raw_line, file_hash,
+        )
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO subsequent_invoices (
+                invoice_id, dossier_id, invoice_number, kind, vendor_id, vendor_name,
+                invoice_date, service_date, amount_eur, currency, note, source_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                source_id,
+                dossier_id,
+                columns[0],
+                columns[1] or None,
+                columns[2],
+                columns[3] or None,
+                _date(columns[4]),
+                _date(columns[5]),
+                _decimal(columns[6]),
+                columns[7] or None,
+                columns[8] or None,
+                source_id,
+            ],
+        )
+        loaded += 1
+    return loaded
+
+
+def _ingest_gl_lines(connection, dossier_id: str, root: Path) -> int:
+    path = _find_file(root, "sachkontobuchungen.txt")
+    if path is None:
+        return 0
+    document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    source_rows = []
+    gl_rows = []
+    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        columns = next(csv.reader([raw_line], delimiter=";", quotechar='"'))
+        if len(columns) != 24:
+            continue
+        source_id = f"gl:{line_number}"
+        source_rows.append(
+            [
+                source_id, dossier_id, document_id, relative_path, "txt",
+                line_number, raw_line, file_hash,
+            ]
+        )
+        gl_rows.append(
+            [
+                source_id,
+                dossier_id,
+                columns[0],
+                columns[1] or None,
+                columns[4] or None,
+                columns[6].strip().lower() == "ja",
+                _decimal(columns[7]),
+                columns[8] or None,
+                columns[10] or None,
+                _date(columns[11]) if columns[11].strip() else None,
+                columns[12] or None,
+                columns[19] or None,
+                columns[20] or None,
+                source_id,
+            ]
+        )
+    if source_rows:
+        _bulk_insert(
+            connection,
+            "_gl_source_import",
+            "source_locations",
+            [
+                "source_id", "dossier_id", "document_id", "source_file",
+                "source_type", "line_number", "passage", "file_hash",
+            ],
+            source_rows,
+        )
+        _bulk_insert(
+            connection,
+            "_gl_import",
+            "gl_lines",
+            [
+                "line_id", "dossier_id", "account", "period", "booking_type",
+                "is_credit", "amount_eur", "currency", "entry_text", "booking_date",
+                "document_number", "reference", "user_id", "source_id",
+            ],
+            gl_rows,
+        )
+    return len(gl_rows)
+
+
+def _extract_policy_paragraphs(path: Path) -> list[str]:
+    with ZipFile(path) as archive:
+        xml = archive.read("word/document.xml").decode("utf-8")
+    paragraphs: list[str] = []
+    for paragraph_xml in re.findall(r"<w:p(?:\s[^>]*)?>(.*?)</w:p>", xml, flags=re.DOTALL):
+        text = "".join(re.findall(r"<w:t(?:\s[^>]*)?>(.*?)</w:t>", paragraph_xml, flags=re.DOTALL))
+        if text.strip():
+            paragraphs.append(text.strip())
+    return paragraphs
+
+
+def _ingest_payment_control(connection, dossier_id: str, root: Path) -> Decimal | None:
+    threshold_pattern = re.compile(r"ab\s+([\d.]+(?:,\d+)?)\s*EUR", re.IGNORECASE)
+    candidates = sorted(
+        path for path in root.rglob("*") if path.is_file() and path.suffix.lower() == ".docx"
+    )
+    for path in candidates:
+        try:
+            paragraphs = _extract_policy_paragraphs(path)
+        except (KeyError, ValueError, OSError):
+            continue
+        for paragraph_number, paragraph in enumerate(paragraphs, start=1):
+            if "Zahlungsfreigaben" not in paragraph:
+                continue
+            match = threshold_pattern.search(paragraph)
+            if not match:
+                continue
+            document_id, file_hash, relative_path = _register_document(
+                connection, dossier_id, root, path
+            )
+            threshold = _decimal(match.group(1))
+            source_id = "policy:payment-second-approval"
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO source_locations (
+                    source_id, dossier_id, document_id, source_file, source_type,
+                    paragraph_number, passage, file_hash
+                ) VALUES (?, ?, ?, ?, 'docx', ?, ?, ?)
+                """,
+                [
+                    source_id,
+                    dossier_id,
+                    document_id,
+                    relative_path,
+                    paragraph_number,
+                    paragraph,
+                    file_hash,
+                ],
+            )
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO control_rules (
+                    control_id, dossier_id, control_type, threshold_eur, description, source_id
+                ) VALUES ('payment-second-approval', ?, 'PAYMENT_SECOND_APPROVAL', ?, ?, ?)
+                """,
+                [dossier_id, threshold, paragraph, source_id],
+            )
+            return threshold
+    return None
+
+
+def bootstrap_dossier(
+    connection: duckdb.DuckDBPyConnection,
+    root: Path,
+    *,
+    dossier_id: str,
+    name: str,
+    progress: ProgressCallback | None = None,
+) -> dict[str, object]:
+    if not root.exists():
+        raise FileNotFoundError(f"Dossier folder does not exist: {root}")
+
+    report = progress or _noop_progress
+    report("file_upload", 8, "Files received and integrity checked", {})
+    fingerprint = dossier_fingerprint(root)
+    cached = connection.execute(
+        """
+        SELECT c.dossier_id, c.result_json
+        FROM ingestion_cache c
+        WHERE c.fingerprint = ?
+          AND c.dossier_id = (
+              SELECT dossier_id FROM dossiers ORDER BY created_at DESC LIMIT 1
+          )
+        """,
+        [fingerprint],
+    ).fetchone()
+    if cached:
+        result = json.loads(cached[1])
+        connection.execute(
+            "UPDATE dossiers SET created_at = current_timestamp WHERE dossier_id = ?",
+            [cached[0]],
+        )
+        for stage, percent, detail in (
+            ("file_mapping", 25, "Reused the existing file map"),
+            ("entities_extracting", 45, "Reused serialized entities"),
+            ("sub_entities", 62, "Reused linked sub-entities"),
+            ("building_profiles", 82, "Reused generated profiles"),
+            ("profile_enrichment", 100, "Cached dossier is ready"),
+        ):
+            report(stage, percent, detail, {"cache_hits": 1})
+        result["cached"] = True
+        return result
+
+    report("file_mapping", 16, "Mapping supported files and provenance", {})
+    for table in (
+        "findings",
+        "candidates",
+        "control_rules",
+        "payments",
+        "vendor_ledger_entries",
+        "goods_receipts",
+        "master_data_changes",
+        "user_permissions",
+        "assets",
+        "asset_bookings",
+        "subsequent_invoices",
+        "gl_lines",
+        "vendors",
+        "source_locations",
+        "source_documents",
+    ):
+        connection.execute(f"DELETE FROM {table} WHERE dossier_id = ?", [dossier_id])
+    connection.execute("DELETE FROM dossiers WHERE dossier_id = ?", [dossier_id])
+    connection.execute(
+        "INSERT INTO dossiers (dossier_id, name, source_path) VALUES (?, ?, ?)",
+        [dossier_id, name, str(root)],
+    )
+
+    report("entities_extracting", 30, "Extracting vendors and payment entities", {})
+    vendors_loaded = _ingest_vendors(connection, dossier_id, root)
+    payments_loaded = _ingest_payments(connection, dossier_id, root)
+    approval_threshold = _ingest_payment_control(connection, dossier_id, root)
+    report(
+        "entities_extracting", 47, "Core entities extracted",
+        {"vendors": vendors_loaded, "payments": payments_loaded},
+    )
+    report("sub_entities", 52, "Linking ledgers, controls, assets and permissions", {})
+    _ingest_vendor_ledger(connection, dossier_id, root)
+    _ingest_goods_receipts(connection, dossier_id, root)
+    _ingest_master_data_changes(connection, dossier_id, root)
+    _ingest_user_permissions(connection, dossier_id, root)
+    _ingest_assets(connection, dossier_id, root)
+    _ingest_asset_bookings(connection, dossier_id, root)
+    _ingest_subsequent_invoices(connection, dossier_id, root)
+    _ingest_gl_lines(connection, dossier_id, root)
+    report("sub_entities", 68, "Sub-entities linked to source evidence", {})
+
+    # Register the remaining source documents for inventory/provenance.
+    for path in root.rglob("*"):
+        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES:
+            _register_document(connection, dossier_id, root, path)
+
+    report("building_profiles", 74, "Running deterministic detectors", {})
+    candidates_created = detect_payment_splitting(connection, dossier_id)
+    candidates_created += detect_fictitious_vendor(connection, dossier_id)
+    candidates_created += detect_questionable_capitalization(connection, dossier_id)
+    candidates_created += detect_cutoff(connection, dossier_id)
+    documents_loaded = connection.execute(
+        "SELECT count(*) FROM source_documents WHERE dossier_id = ?",
+        [dossier_id],
+    ).fetchone()[0]
+
+    report(
+        "building_profiles", 88, "Risk profiles built",
+        {"candidates": candidates_created},
+    )
+    report("profile_enrichment", 94, "Serializing reusable dossier results", {})
+    result = {
+        "dossier_id": dossier_id,
+        "documents_loaded": documents_loaded,
+        "vendors_loaded": vendors_loaded,
+        "payments_loaded": payments_loaded,
+        "candidates_created": candidates_created,
+        "approval_threshold_eur": approval_threshold,
+        "cached": False,
+    }
+    connection.execute(
+        """
+        INSERT OR REPLACE INTO ingestion_cache (fingerprint, dossier_id, result_json)
+        VALUES (?, ?, ?)
+        """,
+        [fingerprint, dossier_id, json.dumps(result, default=str)],
+    )
+    report(
+        "profile_enrichment", 100, "Profiles enriched and dossier ready",
+        {"documents": documents_loaded, "candidates": candidates_created},
+    )
+    return result

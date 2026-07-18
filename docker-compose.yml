@@ -1,0 +1,55 @@
+services:
+  api:
+    build:
+      context: ./apps/api
+    env_file:
+      - .env
+    environment:
+      AUDIT_DB_PATH: /data/audit.duckdb
+      PRACTICE_DATASET_PATH: /datasets/practice
+      UPLOADS_PATH: /uploads
+      CORS_ORIGINS: '["http://localhost:3000"]'
+      AGENTS_SERVICE_URL: http://agents:8100
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./apps/api/app:/app/app:ro
+      - ./data:/data
+      - ./uploads:/uploads
+      - "./Uebungsdaten Muster Verpackungen:/datasets/practice:ro"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  agents:
+    build:
+      context: ./apps/agents
+    env_file:
+      - .env
+    environment:
+      AUDIT_API_URL: http://api:8000
+    ports:
+      - "8100:8100"
+    volumes:
+      - ./apps/agents/app:/app/app:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8100/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  web:
+    build:
+      context: ./apps/web
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy

@@ -1,0 +1,13 @@
+{
+  "usage": "Evaluation only. Never provide this file to investigator agents.",
+  "decoys": [
+    {"id": "D1", "category": "legitimate_capital_investment"},
+    {"id": "D2", "category": "similar_vendor_names"},
+    {"id": "D3", "category": "legitimate_new_vendor"},
+    {"id": "D4", "category": "documented_customer_rebates"},
+    {"id": "D5", "category": "disclosed_related_party"},
+    {"id": "D6", "category": "documented_asset_scrapping"},
+    {"id": "D7", "category": "revenue_neutral_credit_note"}
+  ]
+}
+

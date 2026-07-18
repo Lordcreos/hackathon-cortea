@@ -1,0 +1,25 @@
+.DS_Store
+.env
+.env.local
+.env.*
+!.env.example
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Node
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+
+# Runtime data
+data/*.duckdb
+data/*.duckdb.wal
+uploads/*
+!uploads/.gitkeep
