@@ -19,6 +19,7 @@ from app.contracts import (
     CandidateDetail,
     CaseChatAnswer,
     CaseChatRequest,
+    DocumentPreview,
     Evidence,
     Finding,
     PaymentItem,
@@ -28,6 +29,7 @@ from app.ingestion.dossier import bootstrap_dossier
 from app.ingestion.practice import bootstrap_practice_dossier
 from app.routers import findings as findings_router
 from app.routers import tools as tools_router
+from app.services.document_preview import build_document_preview
 from app.services.evidence import fetch_evidence
 from app.services.jobs import ingestion_jobs
 
@@ -469,7 +471,7 @@ def evidence(source_id: str) -> Evidence:
 
 
 @app.get("/api/source-document", response_class=FileResponse)
-def source_document(source_id: str) -> FileResponse:
+def source_document(source_id: str, inline: bool = False) -> FileResponse:
     with database_connection(read_only=True) as connection:
         row = connection.execute(
             """
@@ -491,4 +493,64 @@ def source_document(source_id: str) -> FileResponse:
         raise HTTPException(status_code=400, detail="Invalid source document path") from error
     if not document.is_file():
         raise HTTPException(status_code=404, detail="Original document is not available")
-    return FileResponse(document)
+    return FileResponse(
+        document,
+        filename=document.name,
+        content_disposition_type="inline" if inline else "attachment",
+    )
+
+
+@app.get("/api/evidence-preview", response_model=DocumentPreview)
+def evidence_preview(source_id: str) -> DocumentPreview:
+    with database_connection(read_only=True) as connection:
+        row = connection.execute(
+            """
+            SELECT s.source_id, s.dossier_id, s.source_file, s.source_type,
+                   s.page, s.sheet, s.cell, s.row_number, s.line_number,
+                   s.paragraph_number, s.passage, s.file_hash, d.source_path
+            FROM source_locations s
+            JOIN dossiers d ON d.dossier_id = s.dossier_id
+            WHERE s.source_id = ?
+            """,
+            [source_id],
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Evidence source not found")
+
+    evidence_item = Evidence(
+        source_id=row[0],
+        dossier_id=row[1],
+        source_file=row[2],
+        source_type=row[3],
+        page=row[4],
+        sheet=row[5],
+        cell=row[6],
+        row_number=row[7],
+        line_number=row[8],
+        paragraph_number=row[9],
+        passage=row[10],
+        file_hash=row[11],
+    )
+    root = Path(row[12]).resolve()
+    document = (root / evidence_item.source_file).resolve()
+    try:
+        document.relative_to(root)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid source document path") from error
+    if not document.is_file():
+        raise HTTPException(status_code=404, detail="Original document is not available")
+
+    try:
+        lines, truncated = build_document_preview(document, evidence_item)
+    except (BadZipFile, KeyError, OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=422,
+            detail="Document preview could not be generated",
+        ) from error
+    return DocumentPreview(
+        source_id=evidence_item.source_id,
+        source_file=evidence_item.source_file,
+        source_type=evidence_item.source_type,
+        lines=lines,
+        truncated=truncated,
+    )

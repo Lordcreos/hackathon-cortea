@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type CandidateDetail,
+  type DocumentPreview,
   type Evidence,
   type Finding,
   type ProcessingJob,
@@ -87,6 +88,7 @@ export function EvidencePanel({
 }: EvidencePanelProps) {
   const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
   const [activeSource, setActiveSource] = useState<Evidence | null>(null);
+  const [activePreview, setActivePreview] = useState<DocumentPreview | null>(null);
   const [referenceLoading, setReferenceLoading] = useState(false);
   const [referenceError, setReferenceError] = useState<string | null>(null);
   const [chatThreads, setChatThreads] = useState<Record<string, ChatEntry[]>>({});
@@ -95,6 +97,7 @@ export function EvidencePanel({
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
   const requestSequence = useRef(0);
+  const previewMatchRef = useRef<HTMLElement | null>(null);
   const referenceIds = useMemo(() => Array.from(new Set([
     ...(detail?.evidence.map((source) => source.source_id) ?? []),
     ...(detail?.payments.map((payment) => payment.source_id) ?? []),
@@ -106,6 +109,7 @@ export function EvidencePanel({
     requestSequence.current += 1;
     setActiveSourceId(null);
     setActiveSource(null);
+    setActivePreview(null);
     setReferenceError(null);
     setReferenceLoading(false);
     setChatInput("");
@@ -114,21 +118,32 @@ export function EvidencePanel({
     setChatOpen(false);
   }, [detail?.candidate_id]);
 
+  useEffect(() => {
+    if (!activePreview) return;
+    const frame = window.requestAnimationFrame(() => {
+      previewMatchRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activePreview]);
+
   async function openReference(sourceId: string) {
     const sequence = ++requestSequence.current;
     setActiveSourceId(sourceId);
+    setChatOpen(false);
+    setActivePreview(null);
     setReferenceError(null);
     const loaded = detail?.evidence.find((source) => source.source_id === sourceId);
-    if (loaded) {
-      setActiveSource(loaded);
-      setReferenceLoading(false);
-      return;
-    }
     setActiveSource(null);
     setReferenceLoading(true);
     try {
-      const source = await api.evidence(sourceId);
-      if (sequence === requestSequence.current) setActiveSource(source);
+      const [source, preview] = await Promise.all([
+        loaded ? Promise.resolve(loaded) : api.evidence(sourceId),
+        api.evidencePreview(sourceId),
+      ]);
+      if (sequence === requestSequence.current) {
+        setActiveSource(source);
+        setActivePreview(preview);
+      }
     } catch (reason) {
       if (sequence === requestSequence.current) {
         setReferenceError(reason instanceof Error ? reason.message : "Could not load reference");
@@ -136,6 +151,15 @@ export function EvidencePanel({
     } finally {
       if (sequence === requestSequence.current) setReferenceLoading(false);
     }
+  }
+
+  function closeReference() {
+    requestSequence.current += 1;
+    setActiveSourceId(null);
+    setActiveSource(null);
+    setActivePreview(null);
+    setReferenceError(null);
+    setReferenceLoading(false);
   }
 
   function navigateReference(offset: number) {
@@ -199,7 +223,7 @@ export function EvidencePanel({
   return (
     <div className="panel-backdrop" role="presentation" onClick={onClose}>
       <aside
-        className={`evidence-panel${chatOpen ? " evidence-panel--chat" : ""}`}
+        className={`evidence-panel${chatOpen ? " evidence-panel--chat" : ""}${activeSourceId ? " evidence-panel--reference" : ""}`}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="evidence-panel__header">
@@ -211,7 +235,11 @@ export function EvidencePanel({
             <button
               className="ask-agent-button"
               type="button"
-              onClick={() => setChatOpen((value) => !value)}
+              onClick={() => {
+                const nextValue = !chatOpen;
+                if (nextValue) closeReference();
+                setChatOpen(nextValue);
+              }}
             >
               {chatOpen ? "Close chat" : "Ask agent"} <span>✦</span>
             </button>
@@ -285,12 +313,22 @@ export function EvidencePanel({
               <details id={`source-${source.source_id}`} key={source.source_id}>
                 <summary>
                   <span><b>{source.source_type.toUpperCase()}</b>{source.source_file}</span>
-                  <code>{source.source_id} · {evidenceLocation(source)}</code>
+                  <button
+                    className="source-preview-trigger"
+                    type="button"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      void openReference(source.source_id);
+                    }}
+                  >
+                    {source.source_id} · {evidenceLocation(source)} ↗
+                  </button>
                 </summary>
                 <pre>{source.passage}</pre>
                 <div className="source-meta">
                   <button type="button" onClick={() => void openReference(source.source_id)}>
-                    Open reference explorer ↗
+                    Open original document preview ↗
                   </button>
                   <span>SHA-256 {source.file_hash}</span>
                 </div>
@@ -464,38 +502,100 @@ export function EvidencePanel({
         )}
 
         {activeSourceId && (
-          <aside className="reference-explorer" aria-label="Evidence reference explorer">
+          <section className="document-preview" aria-label="Source document preview">
             <header>
               <div>
-                <small>Evidence reference</small>
-                <strong>{activeSourceId}</strong>
+                <div className="eyebrow">Source document</div>
+                <strong>{activeSource?.source_file ?? activeSourceId}</strong>
+                <small>{activeSourceId}</small>
               </div>
               <nav aria-label="Reference navigation">
                 <button type="button" onClick={() => navigateReference(-1)} aria-label="Previous reference">←</button>
                 <span>{Math.max(referenceIds.indexOf(activeSourceId) + 1, 1)} / {referenceIds.length}</span>
                 <button type="button" onClick={() => navigateReference(1)} aria-label="Next reference">→</button>
-                <button className="reference-explorer__close" type="button" onClick={() => setActiveSourceId(null)} aria-label="Close reference">×</button>
+                <button className="document-preview__close" type="button" onClick={closeReference} aria-label="Close document preview">×</button>
               </nav>
             </header>
-            {referenceLoading && <div className="reference-explorer__loading"><span className="spinner" /> Resolving source…</div>}
-            {referenceError && <div className="reference-explorer__error">{referenceError}</div>}
-            {activeSource && (
-              <div className="reference-explorer__body">
-                <div className="reference-explorer__facts">
+            {referenceLoading && <div className="document-preview__loading"><span className="spinner" /> Reading document and locating evidence…</div>}
+            {referenceError && <div className="document-preview__error">{referenceError}</div>}
+            {activeSource && activePreview && (
+              <div className="document-preview__body">
+                <div className="document-preview__facts">
                   <span>{activeSource.source_type.toUpperCase()}</span>
-                  <strong>{activeSource.source_file}</strong>
-                  <code>{evidenceLocation(activeSource)}</code>
+                  <div><small>Identified location</small><strong>{evidenceLocation(activeSource)}</strong></div>
+                  <div><small>Provenance</small><code>{activeSource.source_id}</code></div>
                 </div>
-                <pre>{activeSource.passage}</pre>
+                {activeSource.source_type === "pdf" ? (
+                  <>
+                    <div className="document-preview__match">
+                      <small>Evidence identified on page {activeSource.page ?? 1}</small>
+                      <p>{activeSource.passage}</p>
+                    </div>
+                    <div className="document-preview__pdf-frame">
+                      <iframe
+                        src={`${api.sourceDocumentUrl(activeSource.source_id, true)}#page=${activeSource.page ?? 1}&view=FitH`}
+                        title={`Preview of ${activeSource.source_file}`}
+                      />
+                    </div>
+                  </>
+                ) : activeSource.source_type === "docx" ? (
+                  <div className="document-preview__word-canvas">
+                    <article className="document-preview__word-page">
+                      <header>
+                        <small>Document preview</small>
+                        <span>{activeSource.source_file.split("/").at(-1)}</span>
+                      </header>
+                      {activePreview.lines.map((line, index) => (
+                        <p
+                          className={line.highlighted ? "document-preview__word-match" : ""}
+                          id={line.highlighted ? `preview-match-${activeSource.source_id}` : undefined}
+                          key={`${line.label}-${index}`}
+                          ref={(element) => {
+                            if (line.highlighted) previewMatchRef.current = element;
+                          }}
+                        >
+                          {line.content}
+                          {line.highlighted && <mark>Evidence identified</mark>}
+                        </p>
+                      ))}
+                      <footer>Source document · {activeSource.file_hash.slice(0, 12)}</footer>
+                    </article>
+                  </div>
+                ) : (
+                  <div className="document-preview__sheet" aria-label="Document context with highlighted evidence">
+                    <div className="document-preview__sheet-bar">
+                      <span>{activeSource.source_file}</span>
+                      <code>{evidenceLocation(activeSource)}</code>
+                    </div>
+                    <ol className="document-preview__lines">
+                      {activePreview.lines.map((line, index) => (
+                        <li
+                          className={line.highlighted ? "document-preview__line--highlighted" : ""}
+                          key={`${line.label}-${index}`}
+                          ref={(element) => {
+                            if (line.highlighted) previewMatchRef.current = element;
+                          }}
+                        >
+                          <span>{line.label}</span>
+                          <code>{line.content || " "}</code>
+                          {line.highlighted && <b>Matched evidence</b>}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+                {activePreview.truncated && (
+                  <p className="document-preview__context-note">Showing the surrounding context. Open the original to inspect the complete document.</p>
+                )}
                 <footer>
-                  <span>SHA-256 {activeSource.file_hash}</span>
+                  <span>SHA-256<br />{activeSource.file_hash}</span>
                   <a href={api.sourceDocumentUrl(activeSource.source_id)} target="_blank" rel="noreferrer">
-                    Open original document ↗
+                    Download source file ↗
                   </a>
                 </footer>
               </div>
             )}
-          </aside>
+          </section>
         )}
 
         <footer className="panel-footer">

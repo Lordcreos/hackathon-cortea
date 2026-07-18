@@ -26,6 +26,20 @@ class Evidence(BaseModel):
     file_hash: str
 
 
+class DocumentPreviewLine(BaseModel):
+    label: str
+    content: str
+    highlighted: bool = False
+
+
+class DocumentPreview(BaseModel):
+    source_id: str
+    source_file: str
+    source_type: SourceType
+    lines: list[DocumentPreviewLine] = Field(default_factory=list)
+    truncated: bool = False
+
+
 class PaymentItem(BaseModel):
     payment_id: str
     vendor_id: str

@@ -91,6 +91,18 @@ def test_tool_candidate_and_source(client):
     assert document.status_code == 200
     assert document.text == "payment line\n"
 
+    inline_document = client.get(
+        "/api/source-document",
+        params={"source_id": "gl:1", "inline": "true"},
+    )
+    assert inline_document.headers["content-disposition"].startswith("inline;")
+
+    preview = client.get("/api/evidence-preview", params={"source_id": "gl:1"})
+    assert preview.status_code == 200
+    assert preview.json()["lines"] == [
+        {"label": "1", "content": "payment line", "highlighted": True}
+    ]
+
 
 def _draft(**overrides):
     draft = {

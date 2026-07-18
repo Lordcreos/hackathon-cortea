@@ -39,6 +39,20 @@ export type Evidence = {
   file_hash: string;
 };
 
+export type DocumentPreviewLine = {
+  label: string;
+  content: string;
+  highlighted: boolean;
+};
+
+export type DocumentPreview = {
+  source_id: string;
+  source_file: string;
+  source_type: Evidence["source_type"];
+  lines: DocumentPreviewLine[];
+  truncated: boolean;
+};
+
 export type Payment = {
   payment_id: string;
   vendor_id: string;
@@ -147,8 +161,10 @@ export const api = {
   candidates: () => request<Candidate[]>("/api/candidates"),
   candidate: (id: string) => request<CandidateDetail>(`/api/candidates/${id}`),
   evidence: (id: string) => request<Evidence>(`/api/evidence/${encodeURIComponent(id)}`),
-  sourceDocumentUrl: (id: string) =>
-    `${API_URL}/api/source-document?source_id=${encodeURIComponent(id)}`,
+  evidencePreview: (id: string) =>
+    request<DocumentPreview>(`/api/evidence-preview?source_id=${encodeURIComponent(id)}`),
+  sourceDocumentUrl: (id: string, inline = false) =>
+    `${API_URL}/api/source-document?source_id=${encodeURIComponent(id)}${inline ? "&inline=true" : ""}`,
   bootstrap: () => request("/api/practice/bootstrap", { method: "POST" }),
   startPracticeJob: () =>
     request<ProcessingJob<BootstrapResult>>("/api/practice/jobs", { method: "POST" }),
