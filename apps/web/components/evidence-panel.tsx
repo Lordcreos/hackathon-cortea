@@ -1,4 +1,14 @@
-import type { CandidateDetail, Finding, ProcessingJob } from "@/lib/api";
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import {
+  api,
+  type CandidateDetail,
+  type Evidence,
+  type Finding,
+  type ProcessingJob,
+} from "@/lib/api";
 
 const eur = new Intl.NumberFormat("en-DE", {
   style: "currency",
@@ -15,6 +25,20 @@ type EvidencePanelProps = {
   onInvestigate: (candidateId: string) => void;
   onClose: () => void;
 };
+
+type ChatEntry = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  evidenceIds: string[];
+  followUpQuestions: string[];
+};
+
+const starterQuestions = [
+  "Why was this candidate selected?",
+  "What evidence supports and challenges this case?",
+  "What information is still missing?",
+];
 
 const statusTone: Record<Finding["status"], string> = {
   REJECTED: "status-dot--green",
@@ -35,6 +59,23 @@ function effectRow(label: string, value: string | null) {
   );
 }
 
+function evidenceLocation(source: Evidence) {
+  if (source.page) return `Page ${source.page}`;
+  if (source.sheet) return `${source.sheet}${source.cell ? ` · ${source.cell}` : ""}`;
+  if (source.row_number) return `Row ${source.row_number}`;
+  if (source.line_number) return `Line ${source.line_number}`;
+  if (source.paragraph_number) return `Paragraph ${source.paragraph_number}`;
+  return "Document level";
+}
+
+function ReferenceLink({ id, onOpen }: { id: string; onOpen: (id: string) => void }) {
+  return (
+    <button className="reference-link" type="button" onClick={() => onOpen(id)}>
+      <code>{id}</code><span aria-hidden="true">↗</span>
+    </button>
+  );
+}
+
 export function EvidencePanel({
   detail,
   finding,
@@ -44,6 +85,110 @@ export function EvidencePanel({
   onInvestigate,
   onClose,
 }: EvidencePanelProps) {
+  const [activeSourceId, setActiveSourceId] = useState<string | null>(null);
+  const [activeSource, setActiveSource] = useState<Evidence | null>(null);
+  const [referenceLoading, setReferenceLoading] = useState(false);
+  const [referenceError, setReferenceError] = useState<string | null>(null);
+  const [chatThreads, setChatThreads] = useState<Record<string, ChatEntry[]>>({});
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
+  const requestSequence = useRef(0);
+  const referenceIds = useMemo(() => Array.from(new Set([
+    ...(detail?.evidence.map((source) => source.source_id) ?? []),
+    ...(detail?.payments.map((payment) => payment.source_id) ?? []),
+    ...(finding?.evidence_ids ?? []),
+    ...(finding?.counter_evidence_ids ?? []),
+  ])), [detail, finding]);
+
+  useEffect(() => {
+    requestSequence.current += 1;
+    setActiveSourceId(null);
+    setActiveSource(null);
+    setReferenceError(null);
+    setReferenceLoading(false);
+    setChatInput("");
+    setChatError(null);
+    setChatLoading(false);
+    setChatOpen(false);
+  }, [detail?.candidate_id]);
+
+  async function openReference(sourceId: string) {
+    const sequence = ++requestSequence.current;
+    setActiveSourceId(sourceId);
+    setReferenceError(null);
+    const loaded = detail?.evidence.find((source) => source.source_id === sourceId);
+    if (loaded) {
+      setActiveSource(loaded);
+      setReferenceLoading(false);
+      return;
+    }
+    setActiveSource(null);
+    setReferenceLoading(true);
+    try {
+      const source = await api.evidence(sourceId);
+      if (sequence === requestSequence.current) setActiveSource(source);
+    } catch (reason) {
+      if (sequence === requestSequence.current) {
+        setReferenceError(reason instanceof Error ? reason.message : "Could not load reference");
+      }
+    } finally {
+      if (sequence === requestSequence.current) setReferenceLoading(false);
+    }
+  }
+
+  function navigateReference(offset: number) {
+    if (!activeSourceId || referenceIds.length === 0) return;
+    const current = referenceIds.indexOf(activeSourceId);
+    const next = (Math.max(current, 0) + offset + referenceIds.length) % referenceIds.length;
+    void openReference(referenceIds[next]);
+  }
+
+  async function sendChat(question?: string) {
+    if (!detail || chatLoading) return;
+    const message = (question ?? chatInput).trim();
+    if (!message) return;
+    const candidateId = detail.candidate_id;
+    const currentThread = chatThreads[candidateId] ?? [];
+    const userEntry: ChatEntry = {
+      id: `${Date.now()}-user`,
+      role: "user",
+      content: message,
+      evidenceIds: [],
+      followUpQuestions: [],
+    };
+    setChatThreads((threads) => ({
+      ...threads,
+      [candidateId]: [...(threads[candidateId] ?? []), userEntry],
+    }));
+    setChatInput("");
+    setChatError(null);
+    setChatLoading(true);
+    try {
+      const answer = await api.chat(
+        candidateId,
+        message,
+        currentThread.map(({ role, content }) => ({ role, content })),
+      );
+      const assistantEntry: ChatEntry = {
+        id: `${Date.now()}-assistant`,
+        role: "assistant",
+        content: answer.answer,
+        evidenceIds: answer.evidence_ids,
+        followUpQuestions: answer.follow_up_questions,
+      };
+      setChatThreads((threads) => ({
+        ...threads,
+        [candidateId]: [...(threads[candidateId] ?? []), assistantEntry],
+      }));
+    } catch (reason) {
+      setChatError(reason instanceof Error ? reason.message : "Case agent could not answer");
+    } finally {
+      setChatLoading(false);
+    }
+  }
+
   if (!detail) return null;
   const total = Number(detail.calculated_values.total_eur ?? 0);
   const threshold = Number(detail.calculated_values.approval_threshold_eur ?? 0);
@@ -53,15 +198,27 @@ export function EvidencePanel({
 
   return (
     <div className="panel-backdrop" role="presentation" onClick={onClose}>
-      <aside className="evidence-panel" onClick={(event) => event.stopPropagation()}>
+      <aside
+        className={`evidence-panel${chatOpen ? " evidence-panel--chat" : ""}`}
+        onClick={(event) => event.stopPropagation()}
+      >
         <header className="evidence-panel__header">
           <div>
             <div className="eyebrow">Candidate investigation</div>
             <h2>{detail.title}</h2>
           </div>
-          <button className="icon-button" onClick={onClose} aria-label="Close evidence panel">
-            ×
-          </button>
+          <div className="evidence-panel__actions">
+            <button
+              className="ask-agent-button"
+              type="button"
+              onClick={() => setChatOpen((value) => !value)}
+            >
+              {chatOpen ? "Close chat" : "Ask agent"} <span>✦</span>
+            </button>
+            <button className="icon-button" onClick={onClose} aria-label="Close evidence panel">
+              ×
+            </button>
+          </div>
         </header>
 
         <section className="case-amount">
@@ -114,7 +271,7 @@ export function EvidencePanel({
                     <span>{payment.payment_date} · {payment.vendor_name ?? payment.vendor_id}</span>
                     <small>{payment.document_number ?? "No document"} · {payment.reference ?? "No reference"} · {payment.user_id ?? "No user"}</small>
                   </div>
-                  <code>{payment.source_id}</code>
+                  <ReferenceLink id={payment.source_id} onOpen={openReference} />
                 </div>
               ))}
             </div>
@@ -125,19 +282,18 @@ export function EvidencePanel({
           <h3>Traceable evidence</h3>
           <div className="source-list">
             {detail.evidence.map((source) => (
-              <details key={source.source_id}>
+              <details id={`source-${source.source_id}`} key={source.source_id}>
                 <summary>
                   <span><b>{source.source_type.toUpperCase()}</b>{source.source_file}</span>
-                  <code>
-                    {source.line_number
-                      ? `line ${source.line_number}`
-                      : source.row_number
-                        ? `row ${source.row_number}`
-                        : `paragraph ${source.paragraph_number}`}
-                  </code>
+                  <code>{source.source_id} · {evidenceLocation(source)}</code>
                 </summary>
                 <pre>{source.passage}</pre>
-                <div className="source-meta">SHA-256 {source.file_hash}</div>
+                <div className="source-meta">
+                  <button type="button" onClick={() => void openReference(source.source_id)}>
+                    Open reference explorer ↗
+                  </button>
+                  <span>SHA-256 {source.file_hash}</span>
+                </div>
               </details>
             ))}
           </div>
@@ -181,12 +337,16 @@ export function EvidencePanel({
             <div className="finding-evidence-grid">
               <div>
                 <h3>Supporting sources</h3>
-                {finding.evidence_ids.map((id) => <code key={id}>{id}</code>)}
+                {finding.evidence_ids.map((id) => (
+                  <ReferenceLink id={id} onOpen={openReference} key={id} />
+                ))}
               </div>
               <div>
                 <h3>Counter-evidence</h3>
                 {finding.counter_evidence_ids.length > 0
-                  ? finding.counter_evidence_ids.map((id) => <code key={id}>{id}</code>)
+                  ? finding.counter_evidence_ids.map((id) => (
+                    <ReferenceLink id={id} onOpen={openReference} key={id} />
+                  ))
                   : <span>None returned</span>}
               </div>
             </div>
@@ -213,11 +373,129 @@ export function EvidencePanel({
           </section>
         )}
 
+        <section className="panel-section case-chat" id={`case-chat-${detail.candidate_id}`}>
+          <div className="case-chat__heading">
+            <div>
+              <div className="eyebrow">Case assistant</div>
+              <h3>Ask about this possible fraud</h3>
+              <p>The agent answers from this dossier and links every available source.</p>
+            </div>
+            <div className="case-chat__heading-actions">
+              <span className={chatLoading ? "case-chat__status case-chat__status--busy" : "case-chat__status"}>
+                {chatLoading ? "Agent reading evidence" : "Ready"}
+              </span>
+              <button type="button" onClick={() => setChatOpen(false)} aria-label="Close case chat">×</button>
+            </div>
+          </div>
+
+          <div className="case-chat__messages">
+            {(chatThreads[detail.candidate_id] ?? []).length === 0 && (
+              <div className="case-chat__empty">
+                <strong>What would you like to clarify?</strong>
+                <span>Ask about amounts, controls, missing evidence or innocent explanations.</span>
+                <div>
+                  {starterQuestions.map((question) => (
+                    <button type="button" key={question} onClick={() => void sendChat(question)}>
+                      {question}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {(chatThreads[detail.candidate_id] ?? []).map((message) => (
+              <article className={`case-chat__message case-chat__message--${message.role}`} key={message.id}>
+                <small>{message.role === "user" ? "You" : "Case Assistant"}</small>
+                <p>{message.content}</p>
+                {message.evidenceIds.length > 0 && (
+                  <div className="case-chat__references">
+                    <span>Sources</span>
+                    {message.evidenceIds.map((id) => (
+                      <ReferenceLink id={id} onOpen={openReference} key={id} />
+                    ))}
+                  </div>
+                )}
+                {message.followUpQuestions.length > 0 && (
+                  <div className="case-chat__followups">
+                    {message.followUpQuestions.map((question) => (
+                      <button type="button" key={question} onClick={() => void sendChat(question)}>
+                        {question}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </article>
+            ))}
+            {chatLoading && (
+              <div className="case-chat__thinking"><span className="spinner" /> Agent is checking the candidate and its evidence…</div>
+            )}
+          </div>
+
+          {chatError && <div className="case-chat__error">{chatError}</div>}
+          <form
+            className="case-chat__composer"
+            onSubmit={(event) => { event.preventDefault(); void sendChat(); }}
+          >
+            <textarea
+              value={chatInput}
+              onChange={(event) => setChatInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void sendChat();
+                }
+              }}
+              placeholder="Ask a question about this candidate…"
+              rows={2}
+              maxLength={4000}
+              disabled={chatLoading}
+            />
+            <button type="submit" disabled={chatLoading || !chatInput.trim()} aria-label="Send question">
+              {chatLoading ? <span className="spinner" /> : "→"}
+            </button>
+          </form>
+          <small className="case-chat__disclaimer">Answers are limited to available dossier evidence and do not replace auditor judgment.</small>
+        </section>
+
         {investigateError && (
           <div className="error-banner">
             <strong>Investigation error</strong>
             <span>{investigateError}</span>
           </div>
+        )}
+
+        {activeSourceId && (
+          <aside className="reference-explorer" aria-label="Evidence reference explorer">
+            <header>
+              <div>
+                <small>Evidence reference</small>
+                <strong>{activeSourceId}</strong>
+              </div>
+              <nav aria-label="Reference navigation">
+                <button type="button" onClick={() => navigateReference(-1)} aria-label="Previous reference">←</button>
+                <span>{Math.max(referenceIds.indexOf(activeSourceId) + 1, 1)} / {referenceIds.length}</span>
+                <button type="button" onClick={() => navigateReference(1)} aria-label="Next reference">→</button>
+                <button className="reference-explorer__close" type="button" onClick={() => setActiveSourceId(null)} aria-label="Close reference">×</button>
+              </nav>
+            </header>
+            {referenceLoading && <div className="reference-explorer__loading"><span className="spinner" /> Resolving source…</div>}
+            {referenceError && <div className="reference-explorer__error">{referenceError}</div>}
+            {activeSource && (
+              <div className="reference-explorer__body">
+                <div className="reference-explorer__facts">
+                  <span>{activeSource.source_type.toUpperCase()}</span>
+                  <strong>{activeSource.source_file}</strong>
+                  <code>{evidenceLocation(activeSource)}</code>
+                </div>
+                <pre>{activeSource.passage}</pre>
+                <footer>
+                  <span>SHA-256 {activeSource.file_hash}</span>
+                  <a href={api.sourceDocumentUrl(activeSource.source_id)} target="_blank" rel="noreferrer">
+                    Open original document ↗
+                  </a>
+                </footer>
+              </div>
+            )}
+          </aside>
         )}
 
         <footer className="panel-footer">

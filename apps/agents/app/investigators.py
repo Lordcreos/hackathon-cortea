@@ -2,7 +2,7 @@ from agents import Agent, ModelSettings
 
 from app.config import get_settings
 from app.context import InvestigationContext
-from app.contracts import FindingDraft, SkepticAssessment, SpecialistAssessment
+from app.contracts import CaseChatAnswer, FindingDraft, SkepticAssessment, SpecialistAssessment
 from app.tools import DATA_TOOLS, MEMORY_TOOLS
 
 
@@ -71,6 +71,18 @@ Hard constraints:
 - High-risk findings need evidence from at least two different source documents.
 """
 
+CASE_ASSISTANT = """
+You are the Case Assistant inside a fraud-candidate detail panel. Answer the user's question
+about the current candidate using ONLY data returned by tools. Start by calling get_candidate.
+Use get_source for exact cited passages and run_audit_test or get_related_transactions when the
+question requires broader context. Be concise but specific, explain accounting and control terms
+in plain language, and distinguish facts from interpretations. Never invent documents, approvals,
+people, amounts, or source IDs. evidence_ids must contain only source_id values actually returned
+by tools. If the dossier cannot answer something, say exactly what is missing. Provide up to three
+useful follow-up questions. Do not change the finding or claim fraud is proven merely because a
+rule triggered.
+"""
+
 
 def _model_name() -> str:
     return get_settings().openai_model
@@ -136,4 +148,14 @@ def build_audit_lead() -> Agent[InvestigationContext]:
         model=_model_name(),
         tools=specialist_tools + DATA_TOOLS + MEMORY_TOOLS,
         output_type=FindingDraft,
+    )
+
+
+def build_case_assistant() -> Agent[InvestigationContext]:
+    return Agent[InvestigationContext](
+        name="Case Assistant",
+        instructions=CASE_ASSISTANT,
+        model=_model_name(),
+        tools=DATA_TOOLS,
+        output_type=CaseChatAnswer,
     )

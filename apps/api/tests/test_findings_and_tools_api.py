@@ -12,12 +12,16 @@ def client(tmp_path, monkeypatch):
     from app.main import app as fastapi_app
 
     with TestClient(fastapi_app) as test_client:
+        source_folder = tmp_path / "Sachkonten"
+        source_folder.mkdir()
+        (source_folder / "S.txt").write_text("payment line\n", encoding="utf-8")
         with database_connection() as connection:
             connection.execute(
                 """
                 INSERT INTO dossiers (dossier_id, name, source_path)
-                VALUES ('test', 'Test', '/tmp')
-                """
+                VALUES ('test', 'Test', ?)
+                """,
+                [str(tmp_path)],
             )
             connection.execute(
                 """
@@ -82,6 +86,10 @@ def test_tool_candidate_and_source(client):
     source = client.get("/api/tools/sources/gl:1")
     assert source.status_code == 200
     assert source.json()["passage"] == "payment line"
+
+    document = client.get("/api/source-document", params={"source_id": "gl:1"})
+    assert document.status_code == 200
+    assert document.text == "payment line\n"
 
 
 def _draft(**overrides):

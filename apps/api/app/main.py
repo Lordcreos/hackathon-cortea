@@ -9,6 +9,7 @@ from zipfile import BadZipFile, ZipFile
 import httpx
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from app.config import get_settings
 from app.contracts import (
@@ -16,6 +17,8 @@ from app.contracts import (
     BootstrapResult,
     Candidate,
     CandidateDetail,
+    CaseChatAnswer,
+    CaseChatRequest,
     Evidence,
     Finding,
     PaymentItem,
@@ -408,6 +411,34 @@ async def candidate_investigation_status(job_id: str) -> dict:
     return response.json()
 
 
+@app.post("/api/candidates/{candidate_id}/chat", response_model=CaseChatAnswer)
+async def candidate_chat(candidate_id: str, request: CaseChatRequest) -> CaseChatAnswer:
+    with database_connection(read_only=True) as connection:
+        row = connection.execute(
+            "SELECT dossier_id FROM candidates WHERE candidate_id = ?", [candidate_id]
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    try:
+        async with httpx.AsyncClient(timeout=300) as client:
+            response = await client.post(
+                f"{settings.agents_service_url.rstrip('/')}/chat",
+                json={
+                    "candidate_id": candidate_id,
+                    "dossier_id": row[0],
+                    "message": request.message,
+                    "history": [message.model_dump() for message in request.history[-10:]],
+                },
+            )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=503, detail=f"Agents service unavailable: {error}") from error
+    if response.status_code != 200:
+        detail = response.json().get("detail", response.text) if response.content else ""
+        raise HTTPException(status_code=response.status_code, detail=detail)
+    return CaseChatAnswer.model_validate(response.json())
+
+
 @app.get("/api/evidence/{source_id:path}", response_model=Evidence)
 def evidence(source_id: str) -> Evidence:
     with database_connection(read_only=True) as connection:
@@ -435,3 +466,29 @@ def evidence(source_id: str) -> Evidence:
         passage=row[10],
         file_hash=row[11],
     )
+
+
+@app.get("/api/source-document", response_class=FileResponse)
+def source_document(source_id: str) -> FileResponse:
+    with database_connection(read_only=True) as connection:
+        row = connection.execute(
+            """
+            SELECT d.source_path, s.source_file
+            FROM source_locations s
+            JOIN dossiers d ON d.dossier_id = s.dossier_id
+            WHERE s.source_id = ?
+            """,
+            [source_id],
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Evidence source not found")
+
+    root = Path(row[0]).resolve()
+    document = (root / row[1]).resolve()
+    try:
+        document.relative_to(root)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid source document path") from error
+    if not document.is_file():
+        raise HTTPException(status_code=404, detail="Original document is not available")
+    return FileResponse(document)

@@ -2,7 +2,7 @@ import httpx
 import pytest
 
 from app.client import AuditDataClient
-from app.investigators import build_audit_lead, build_specialists
+from app.investigators import build_audit_lead, build_case_assistant, build_specialists
 
 
 def test_specialists_and_lead_are_buildable():
@@ -18,6 +18,11 @@ def test_specialists_and_lead_are_buildable():
     assert "skeptical_auditor" in tool_names
     assert "run_audit_test" in tool_names
     assert "get_source" in tool_names
+
+    case_assistant = build_case_assistant()
+    assert case_assistant.name == "Case Assistant"
+    assert case_assistant.output_type is not None
+    assert "get_candidate" in [tool.name for tool in case_assistant.tools]
 
 
 @pytest.mark.asyncio

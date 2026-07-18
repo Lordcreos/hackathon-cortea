@@ -114,6 +114,17 @@ export type Finding = {
   innocent_explanations: string[];
 };
 
+export type ChatHistoryMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export type CaseChatAnswer = {
+  answer: string;
+  evidence_ids: string[];
+  follow_up_questions: string[];
+};
+
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -135,6 +146,9 @@ export const api = {
   summary: () => request<AuditSummary>("/api/summary"),
   candidates: () => request<Candidate[]>("/api/candidates"),
   candidate: (id: string) => request<CandidateDetail>(`/api/candidates/${id}`),
+  evidence: (id: string) => request<Evidence>(`/api/evidence/${encodeURIComponent(id)}`),
+  sourceDocumentUrl: (id: string) =>
+    `${API_URL}/api/source-document?source_id=${encodeURIComponent(id)}`,
   bootstrap: () => request("/api/practice/bootstrap", { method: "POST" }),
   startPracticeJob: () =>
     request<ProcessingJob<BootstrapResult>>("/api/practice/jobs", { method: "POST" }),
@@ -181,5 +195,10 @@ export const api = {
     request<ProcessingJob<Finding>>(`/api/candidates/${id}/investigations`, { method: "POST" }),
   investigation: (id: string) =>
     request<ProcessingJob<Finding>>(`/api/investigations/${id}`),
+  chat: (id: string, message: string, history: ChatHistoryMessage[]) =>
+    request<CaseChatAnswer>(`/api/candidates/${id}/chat`, {
+      method: "POST",
+      body: JSON.stringify({ message, history }),
+    }),
   findings: () => request<Finding[]>("/api/findings"),
 };

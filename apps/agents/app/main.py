@@ -10,8 +10,8 @@ from pydantic import BaseModel
 from app.client import AuditDataClient
 from app.config import get_settings
 from app.context import InvestigationContext
-from app.contracts import Finding, FindingDraft
-from app.investigators import build_audit_lead
+from app.contracts import CaseChatAnswer, CaseChatRequest, Finding, FindingDraft
+from app.investigators import build_audit_lead, build_case_assistant
 from app.jobs import investigation_jobs
 
 
@@ -231,3 +231,34 @@ def investigation_status(job_id: str) -> dict:
     if job is None:
         raise HTTPException(status_code=404, detail="Investigation job not found")
     return job
+
+
+@app.post("/chat", response_model=CaseChatAnswer)
+async def case_chat(request: CaseChatRequest) -> CaseChatAnswer:
+    if not settings.openai_api_key:
+        raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
+
+    data_client = AuditDataClient(settings.audit_api_url)
+    context = InvestigationContext(
+        dossier_id=request.dossier_id,
+        data_client=data_client,
+        settings=settings,
+    )
+    recent_history = [message.model_dump() for message in request.history[-10:]]
+    prompt = (
+        f"Candidate: {request.candidate_id}\n"
+        f"Dossier: {request.dossier_id}\n"
+        f"Recent conversation: {json.dumps(recent_history, ensure_ascii=False)}\n"
+        f"User question: {request.message}\n"
+        "Answer the question and return only evidence IDs verified through tools."
+    )
+    try:
+        result = await Runner.run(
+            build_case_assistant(),
+            prompt,
+            context=context,
+            max_turns=20,
+        )
+        return CaseChatAnswer.model_validate(result.final_output)
+    finally:
+        await data_client.aclose()
