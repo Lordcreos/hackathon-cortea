@@ -75,6 +75,51 @@ function evidenceLocation(source: Evidence) {
   return "Document level";
 }
 
+function readableLabel(value: string) {
+  return value.replaceAll("_", " ").toLowerCase();
+}
+
+function entityLabel(detail: CandidateDetail) {
+  return `${detail.entity_type}:${detail.entity_id}`;
+}
+
+function selectionSummary(detail: CandidateDetail, isSafeProfile: boolean) {
+  const values = detail.calculated_values;
+  const paymentCount = Number(values.payment_count ?? detail.payments.length);
+  const total = Number(values.total_eur ?? 0);
+  const threshold = Number(values.approval_threshold_eur ?? 0);
+  const paymentReference = values.payment_reference;
+
+  if (detail.detector === "payment_splitting" && paymentCount > 0) {
+    const date = detail.event_date ? ` on ${detail.event_date}` : "";
+    const vendorName = detail.payments.find((payment) => payment.vendor_name)?.vendor_name;
+    const connectedEntity = vendorName ? `${vendorName} (${entityLabel(detail)})` : entityLabel(detail);
+    const controlComparison = threshold > 0 && total > 0
+      ? ` Each payment remained below the ${eur.format(threshold)} approval control, while their combined exposure reached ${eur.format(total)}.`
+      : total > 0
+        ? ` Their combined exposure reached ${eur.format(total)}.`
+        : "";
+    const sharedReference = paymentReference
+      ? ` The transactions also share payment reference ${String(paymentReference)}.`
+      : "";
+    return `Selected because ${paymentCount} payments are connected to ${connectedEntity}${date}.${controlComparison}${sharedReference}`;
+  }
+
+  if (isSafeProfile) {
+    const evidence = detail.evidence.length === 1 ? "1 traceable source" : `${detail.evidence.length} traceable sources`;
+    const activity = detail.payments.length === 1 ? "1 linked transaction" : `${detail.payments.length} linked transactions`;
+    return `This ${detail.risk.toLowerCase()}-risk profile was classified by control screening after reviewing ${activity} and ${evidence}. The rules below explain the signals retained for ongoing review.`;
+  }
+
+  const matchedRules = detail.rule_ids.slice(0, 3).map(readableLabel);
+  const additionalRuleCount = detail.rule_ids.length - matchedRules.length;
+  const ruleSummary = matchedRules.length > 0
+    ? ` after matching ${matchedRules.join(", ")}${additionalRuleCount > 0 ? ` and ${additionalRuleCount} additional rule${additionalRuleCount === 1 ? "" : "s"}` : ""}`
+    : "";
+  const sources = detail.evidence.length === 1 ? "1 source" : `${detail.evidence.length} sources`;
+  return `The ${readableLabel(detail.detector)} detector selected ${entityLabel(detail)}${ruleSummary}. The dossier connects this signal to ${sources} for verification.`;
+}
+
 function ReferenceLink({ id, onOpen }: { id: string; onOpen: (id: string) => void }) {
   return (
     <button className="reference-link" type="button" onClick={() => onOpen(id)}>
@@ -226,6 +271,7 @@ export function EvidencePanel({
   const calculatedValues = Object.entries(detail.calculated_values).filter(
     ([key]) => key !== "total_eur" && key !== "approval_threshold_eur",
   );
+  const summary = selectionSummary(detail, isSafeProfile);
 
   return (
     <div className="panel-backdrop" role="presentation" onClick={onClose}>
@@ -288,10 +334,104 @@ export function EvidencePanel({
 
         <section className="panel-section">
           <h3>{isSafeProfile ? "Why it received this classification" : "Why it was selected"}</h3>
+          <p className="selection-summary">{summary}</p>
           <div className="rule-list">
             {detail.rule_ids.map((rule) => (
               <span className="rule-chip" key={rule}>{rule.replaceAll("_", " ")}</span>
             ))}
+          </div>
+        </section>
+
+        <section className="connection-sidebar" aria-label="Case connection trace">
+          <header className="connection-sidebar__header">
+            <div>
+              <div className="eyebrow">Traceability map</div>
+              <h3>Connected evidence</h3>
+              <p>Follow the path from the detector signal to every supporting record.</p>
+            </div>
+            <span className={`risk-pill risk-pill--${detail.risk.toLowerCase()}`}>{detail.risk}</span>
+          </header>
+
+          <div className="connection-sidebar__stats">
+            <div><strong>1</strong><span>Entity</span></div>
+            <div><strong>{detail.payments.length}</strong><span>Transactions</span></div>
+            <div><strong>{detail.evidence.length}</strong><span>Sources</span></div>
+          </div>
+
+          <div className="connection-trace">
+            <article className="connection-node connection-node--candidate">
+              <small>01 · Candidate</small>
+              <strong>{detail.title}</strong>
+              <code>{detail.candidate_id}</code>
+            </article>
+
+            <article className="connection-node">
+              <small>02 · Detector</small>
+              <strong>{readableLabel(detail.detector)}</strong>
+              <span>{detail.status} workflow state</span>
+            </article>
+
+            <article className="connection-node">
+              <small>03 · Entity</small>
+              <strong>{entityLabel(detail)}</strong>
+              <span>{detail.event_date ?? "No event date available"}</span>
+            </article>
+
+            <article className="connection-node">
+              <small>04 · Linked activity</small>
+              <strong>{detail.payments.length === 1 ? "1 transaction" : `${detail.payments.length} transactions`}</strong>
+              <span>{total > 0 ? `${eur.format(total)} aggregate exposure` : "Profile-level screening"}</span>
+              {detail.payments.length > 0 && (
+                <div className="connection-activity-list">
+                  {detail.payments.slice(0, 5).map((payment) => (
+                    <button type="button" key={payment.payment_id} onClick={() => void openReference(payment.source_id)}>
+                      <span>{payment.payment_id}</span>
+                      <strong>{eur.format(Number(payment.amount_eur))}</strong>
+                      <small>{payment.reference ?? payment.document_number ?? payment.source_id}</small>
+                    </button>
+                  ))}
+                  {detail.payments.length > 5 && <span>+{detail.payments.length - 5} more transactions</span>}
+                </div>
+              )}
+            </article>
+
+            <article className="connection-node connection-node--rules">
+              <small>05 · Control rules</small>
+              <strong>{detail.rule_ids.length === 1 ? "1 matched rule" : `${detail.rule_ids.length} matched rules`}</strong>
+              <div>
+                {detail.rule_ids.slice(0, 4).map((rule) => <span key={rule}>{readableLabel(rule)}</span>)}
+                {detail.rule_ids.length > 4 && <span>+{detail.rule_ids.length - 4} more</span>}
+              </div>
+            </article>
+
+            {finding && (
+              <article className="connection-node">
+                <small>06 · Agent finding</small>
+                <strong>{finding.status}</strong>
+                <span>{finding.evidence_ids.length} supporting · {finding.counter_evidence_ids.length} counter-evidence</span>
+              </article>
+            )}
+
+            <article className="connection-node connection-node--sources">
+              <small>{finding ? "07" : "06"} · Source records</small>
+              <strong>{detail.evidence.length === 1 ? "1 navigable source" : `${detail.evidence.length} navigable sources`}</strong>
+              <div className="connection-source-list">
+                {detail.evidence.slice(0, 8).map((source) => (
+                  <button
+                    className={activeSourceId === source.source_id ? "connection-source connection-source--active" : "connection-source"}
+                    type="button"
+                    key={source.source_id}
+                    onClick={() => void openReference(source.source_id)}
+                  >
+                    <span>{source.source_file.split("/").at(-1) ?? source.source_file}</span>
+                    <small>{evidenceLocation(source)} · {source.source_id}</small>
+                    <b aria-hidden="true">↗</b>
+                  </button>
+                ))}
+                {detail.evidence.length > 8 && <span className="connection-source-list__more">+{detail.evidence.length - 8} additional sources in the evidence section</span>}
+                {detail.evidence.length === 0 && <span className="connection-source-list__empty">No source record is linked yet.</span>}
+              </div>
+            </article>
           </div>
         </section>
 
