@@ -33,7 +33,7 @@ class AuditDataClient:
         )
 
     async def get_candidate(self, candidate_id: str) -> Any:
-        return await self._get(f"/api/tools/candidates/{candidate_id}")
+        return await self._get(f"/api/candidates/{candidate_id}")
 
     async def get_source(self, source_id: str) -> Any:
         return await self._get(f"/api/tools/sources/{source_id}")

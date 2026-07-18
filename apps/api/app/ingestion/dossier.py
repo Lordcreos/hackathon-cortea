@@ -90,7 +90,15 @@ def _decimal(value: str) -> Decimal:
 
 
 def _date(value: str):
-    return datetime.strptime(value.strip(), "%d.%m.%Y").date()
+    normalized = value.strip()
+    for date_format in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(normalized, date_format).date()
+        except ValueError:
+            continue
+    raise ValueError(
+        f"Invalid date {normalized!r}; expected DD.MM.YYYY, YYYY-MM-DD or DD/MM/YYYY"
+    )
 
 
 def _find_file(root: Path, pattern: str) -> Path | None:
@@ -555,19 +563,68 @@ def _ingest_asset_bookings(connection, dossier_id: str, root: Path) -> int:
 
 
 def _ingest_subsequent_invoices(connection, dossier_id: str, root: Path) -> int:
-    path = _find_file(root, "fakturajournal*kreditoren*.csv") or _find_file(
-        root, "fakturajournal*.csv"
+    path = (
+        _find_file(root, "fakturajournal*januar*2026*kreditoren*.csv")
+        or _find_file(root, "fakturajournal*januar*2026*.csv")
+        or _find_file(root, "fakturajournal*folgeperiode*.csv")
+        or _find_file(root, "fakturajournal*.csv")
     )
     if path is None:
         return 0
     document_id, file_hash, relative_path = _register_document(connection, dossier_id, root, path)
+    lines = _decode_text(path).splitlines()
+    if not lines:
+        return 0
+    header = next(csv.reader([lines[0]], delimiter=";"))
+    header_indexes = {
+        re.sub(
+            r"[^A-Z0-9]+",
+            "_",
+            column.strip().upper().replace("Ä", "AE").replace("Ö", "OE").replace("Ü", "UE"),
+        ).strip("_"): index
+        for index, column in enumerate(header)
+    }
+
+    def required_column(*names: str) -> int:
+        for name in names:
+            if name in header_indexes:
+                return header_indexes[name]
+        raise ValueError(
+            f"{relative_path} is missing required column {' or '.join(names)}"
+        )
+
+    def optional_column(*names: str) -> int | None:
+        return next((header_indexes[name] for name in names if name in header_indexes), None)
+
+    invoice_number_index = required_column("RECHNUNGSNUMMER")
+    kind_index = optional_column("ART")
+    vendor_id_index = required_column("KREDITOR", "DEBITOR")
+    vendor_name_index = optional_column("KREDITORNAME", "DEBITORNAME")
+    invoice_date_index = required_column("FAKTURADATUM", "RECHNUNGSDATUM")
+    service_date_index = required_column("LEISTUNGSDATUM")
+    amount_index = required_column("BETRAG_EUR", "BETRAG")
+    currency_index = optional_column("WAEHRUNG")
+    note_index = optional_column("BEMERKUNG", "NOTIZ")
+    required_indexes = (
+        invoice_number_index,
+        vendor_id_index,
+        invoice_date_index,
+        service_date_index,
+        amount_index,
+    )
     loaded = 0
-    for line_number, raw_line in enumerate(_decode_text(path).splitlines(), start=1):
-        if line_number == 1 or not raw_line.strip():
+    for line_number, raw_line in enumerate(lines[1:], start=2):
+        if not raw_line.strip():
             continue
         columns = next(csv.reader([raw_line], delimiter=";"))
-        if len(columns) < 9:
+        if len(columns) <= max(required_indexes):
             continue
+
+        def value(index: int | None) -> str | None:
+            if index is None or index >= len(columns):
+                return None
+            return columns[index].strip() or None
+
         source_id = f"fj:{line_number}"
         _insert_source_line(
             connection, dossier_id, source_id, document_id, relative_path,
@@ -583,15 +640,15 @@ def _ingest_subsequent_invoices(connection, dossier_id: str, root: Path) -> int:
             [
                 source_id,
                 dossier_id,
-                columns[0],
-                columns[1] or None,
-                columns[2],
-                columns[3] or None,
-                _date(columns[4]),
-                _date(columns[5]),
-                _decimal(columns[6]),
-                columns[7] or None,
-                columns[8] or None,
+                value(invoice_number_index),
+                value(kind_index),
+                value(vendor_id_index),
+                value(vendor_name_index),
+                _date(columns[invoice_date_index]),
+                _date(columns[service_date_index]),
+                _decimal(columns[amount_index]),
+                value(currency_index),
+                value(note_index),
                 source_id,
             ],
         )

@@ -65,3 +65,5 @@ npm run dev
 
 See [PLAN.md](./PLAN.md) for the full delivery plan and acceptance criteria.
 
+For installation on another computer, environment configuration, dataset loading,
+health checks, upgrades, and troubleshooting, see [DEPLOYMENT.md](./DEPLOYMENT.md).

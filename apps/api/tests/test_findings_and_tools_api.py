@@ -137,6 +137,14 @@ def test_review_profiles_include_cleared_and_monitored_entities(client):
     assert detail.json()["evidence"][0]["source_id"] == "safe:2"
 
 
+def test_safe_profile_resolves_to_current_dossier_for_chat(client):
+    from app.main import _candidate_dossier_id
+
+    with database_connection(read_only=True) as connection:
+        assert _candidate_dossier_id(connection, "profile:vendor:V-2") == "test"
+        assert _candidate_dossier_id(connection, "profile:vendor:missing") is None
+
+
 def _draft(**overrides):
     draft = {
         "candidate_id": "cand-1",

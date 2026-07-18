@@ -44,7 +44,7 @@ async def test_client_calls_tool_contract(monkeypatch):
     assert b"vendor_profile" in captured["body"]
 
     await client.get_candidate("cand-1")
-    assert captured["url"] == "http://backend:8000/api/tools/candidates/cand-1"
+    assert captured["url"] == "http://backend:8000/api/candidates/cand-1"
 
     await client.get_related_transactions("V-1", "d1")
     assert captured["url"].startswith("http://backend:8000/api/tools/entities/V-1/transactions")

@@ -183,6 +183,30 @@ def _safe_vendor_profiles(
     return profiles
 
 
+def _candidate_dossier_id(connection, candidate_id: str) -> str | None:
+    row = connection.execute(
+        "SELECT dossier_id FROM candidates WHERE candidate_id = ?",
+        [candidate_id],
+    ).fetchone()
+    if row is not None:
+        return row[0]
+    if not candidate_id.startswith("profile:vendor:"):
+        return None
+    dossier_row = connection.execute(
+        "SELECT dossier_id FROM dossiers ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+    if dossier_row is None:
+        return None
+    return (
+        dossier_row[0]
+        if any(
+            profile.candidate_id == candidate_id
+            for profile in _safe_vendor_profiles(connection, dossier_row[0])
+        )
+        else None
+    )
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -564,10 +588,8 @@ async def candidate_investigation_status(job_id: str) -> dict:
 @app.post("/api/candidates/{candidate_id}/chat", response_model=CaseChatAnswer)
 async def candidate_chat(candidate_id: str, request: CaseChatRequest) -> CaseChatAnswer:
     with database_connection(read_only=True) as connection:
-        row = connection.execute(
-            "SELECT dossier_id FROM candidates WHERE candidate_id = ?", [candidate_id]
-        ).fetchone()
-    if row is None:
+        dossier_id = _candidate_dossier_id(connection, candidate_id)
+    if dossier_id is None:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
     try:
@@ -576,7 +598,7 @@ async def candidate_chat(candidate_id: str, request: CaseChatRequest) -> CaseCha
                 f"{settings.agents_service_url.rstrip('/')}/chat",
                 json={
                     "candidate_id": candidate_id,
-                    "dossier_id": row[0],
+                    "dossier_id": dossier_id,
                     "message": request.message,
                     "history": [message.model_dump() for message in request.history[-10:]],
                 },

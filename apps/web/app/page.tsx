@@ -290,12 +290,6 @@ export default function Home() {
           <span>Cortea</span>
           <em>Fraud Auditor</em>
         </a>
-        <nav className="topnav" aria-label="Primary navigation">
-          <a className="active" href="#investigations">Investigations</a>
-          <a href="#agents">Agents</a>
-          <a href="#documents">Documents</a>
-          <a href="#evaluation">Evaluation</a>
-        </nav>
         <div className={`system-status${error ? " system-status--error" : backendBusy ? " system-status--busy" : ""}`}>
           <span /> {error ? "Backend issue" : backendBusy ? "Backend processing" : "Systems ready"}
         </div>

@@ -41,6 +41,12 @@ const starterQuestions = [
   "What information is still missing?",
 ];
 
+const profileStarterQuestions = [
+  "Why does this profile have its current risk classification?",
+  "What evidence supports this classification?",
+  "What activity should continue to be monitored?",
+];
+
 const statusTone: Record<Finding["status"], string> = {
   REJECTED: "status-dot--green",
   INDICATION: "status-dot--amber",
@@ -233,19 +239,17 @@ export function EvidencePanel({
             <h2>{detail.title}</h2>
           </div>
           <div className="evidence-panel__actions">
-            {!isSafeProfile && (
-              <button
-                className="ask-agent-button"
-                type="button"
-                onClick={() => {
-                  const nextValue = !chatOpen;
-                  if (nextValue) closeReference();
-                  setChatOpen(nextValue);
-                }}
-              >
-                {chatOpen ? "Close chat" : "Ask agent"} <span>✦</span>
-              </button>
-            )}
+            <button
+              className="ask-agent-button"
+              type="button"
+              onClick={() => {
+                const nextValue = !chatOpen;
+                if (nextValue) closeReference();
+                setChatOpen(nextValue);
+              }}
+            >
+              {chatOpen ? "Close chat" : "Ask agent"} <span>✦</span>
+            </button>
             <button className="icon-button" onClick={onClose} aria-label="Close evidence panel">
               ×
             </button>
@@ -418,7 +422,7 @@ export function EvidencePanel({
           <div className="case-chat__heading">
             <div>
               <div className="eyebrow">Case assistant</div>
-              <h3>Ask about this possible fraud</h3>
+              <h3>{isSafeProfile ? "Ask about this audit profile" : "Ask about this possible fraud"}</h3>
               <p>The agent answers from this dossier and links every available source.</p>
             </div>
             <div className="case-chat__heading-actions">
@@ -435,7 +439,7 @@ export function EvidencePanel({
                 <strong>What would you like to clarify?</strong>
                 <span>Ask about amounts, controls, missing evidence or innocent explanations.</span>
                 <div>
-                  {starterQuestions.map((question) => (
+                  {(isSafeProfile ? profileStarterQuestions : starterQuestions).map((question) => (
                     <button type="button" key={question} onClick={() => void sendChat(question)}>
                       {question}
                     </button>
