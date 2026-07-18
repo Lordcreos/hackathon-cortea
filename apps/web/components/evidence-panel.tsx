@@ -214,6 +214,7 @@ export function EvidencePanel({
   }
 
   if (!detail) return null;
+  const isSafeProfile = detail.status === "CLEARED" || detail.status === "MONITORING";
   const total = Number(detail.calculated_values.total_eur ?? 0);
   const threshold = Number(detail.calculated_values.approval_threshold_eur ?? 0);
   const calculatedValues = Object.entries(detail.calculated_values).filter(
@@ -228,21 +229,23 @@ export function EvidencePanel({
       >
         <header className="evidence-panel__header">
           <div>
-            <div className="eyebrow">Candidate investigation</div>
+            <div className="eyebrow">{isSafeProfile ? "Control-screened profile" : "Candidate investigation"}</div>
             <h2>{detail.title}</h2>
           </div>
           <div className="evidence-panel__actions">
-            <button
-              className="ask-agent-button"
-              type="button"
-              onClick={() => {
-                const nextValue = !chatOpen;
-                if (nextValue) closeReference();
-                setChatOpen(nextValue);
-              }}
-            >
-              {chatOpen ? "Close chat" : "Ask agent"} <span>✦</span>
-            </button>
+            {!isSafeProfile && (
+              <button
+                className="ask-agent-button"
+                type="button"
+                onClick={() => {
+                  const nextValue = !chatOpen;
+                  if (nextValue) closeReference();
+                  setChatOpen(nextValue);
+                }}
+              >
+                {chatOpen ? "Close chat" : "Ask agent"} <span>✦</span>
+              </button>
+            )}
             <button className="icon-button" onClick={onClose} aria-label="Close evidence panel">
               ×
             </button>
@@ -280,7 +283,7 @@ export function EvidencePanel({
         </section>
 
         <section className="panel-section">
-          <h3>Why it was selected</h3>
+          <h3>{isSafeProfile ? "Why it received this classification" : "Why it was selected"}</h3>
           <div className="rule-list">
             {detail.rule_ids.map((rule) => (
               <span className="rule-chip" key={rule}>{rule.replaceAll("_", " ")}</span>
@@ -599,7 +602,14 @@ export function EvidencePanel({
         )}
 
         <footer className="panel-footer">
-          {finding ? (
+          {isSafeProfile ? (
+            <>
+              <span className={`status-dot ${detail.risk === "LOW" ? "status-dot--green" : "status-dot--amber"}`} />
+              {detail.risk === "LOW"
+                ? "Control screening completed — no material detector signal."
+                : "Monitoring profile — elevated activity without a hard control breach."}
+            </>
+          ) : finding ? (
             <>
               <span className={`status-dot ${statusTone[finding.status]}`} />
               Investigated by the agent team — verdict {finding.status}.

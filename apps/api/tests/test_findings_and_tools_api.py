@@ -39,7 +39,26 @@ def client(tmp_path, monkeypatch):
                   ('gl:1', 'test', 'doc-1', 'Sachkonten/S.txt', 'txt', NULL, NULL,
                    NULL, NULL, 20, NULL, 'payment line', 'hash-1'),
                   ('policy:1', 'test', 'doc-2', 'Begleitdokumente/P.docx', 'docx', NULL,
-                   NULL, NULL, NULL, NULL, 3, 'policy paragraph', 'hash-2')
+                   NULL, NULL, NULL, NULL, 3, 'policy paragraph', 'hash-2'),
+                  ('safe:2', 'test', 'doc-1', 'Sachkonten/S.txt', 'txt', NULL, NULL,
+                   NULL, NULL, 1, NULL, 'payment line', 'hash-1'),
+                  ('safe:3', 'test', 'doc-1', 'Sachkonten/S.txt', 'txt', NULL, NULL,
+                   NULL, NULL, 1, NULL, 'payment line', 'hash-1')
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO vendors VALUES
+                  ('test', 'V-2', 'Safe Vendor', NULL, 'safe:2'),
+                  ('test', 'V-3', 'Monitored Vendor', NULL, 'safe:3')
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO payments VALUES (
+                    'pay-safe-3', 'test', 'V-3', DATE '2025-10-14', 150000,
+                    'EUR', 'STANDARD', 'DOC-SAFE', 'MV-U01', TIME '10:00:00', 'safe:3'
+                )
                 """
             )
             connection.execute(
@@ -102,6 +121,20 @@ def test_tool_candidate_and_source(client):
     assert preview.json()["lines"] == [
         {"label": "1", "content": "payment line", "highlighted": True}
     ]
+
+
+def test_review_profiles_include_cleared_and_monitored_entities(client):
+    response = client.get("/api/review-profiles")
+    assert response.status_code == 200
+    profiles = response.json()
+    risks = {profile["candidate_id"]: profile["risk"] for profile in profiles}
+    assert risks["profile:vendor:V-2"] == "LOW"
+    assert risks["profile:vendor:V-3"] == "MEDIUM"
+
+    detail = client.get("/api/candidates/profile%3Avendor%3AV-2")
+    assert detail.status_code == 200
+    assert detail.json()["status"] == "CLEARED"
+    assert detail.json()["evidence"][0]["source_id"] == "safe:2"
 
 
 def _draft(**overrides):

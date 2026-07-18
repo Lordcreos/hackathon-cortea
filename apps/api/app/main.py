@@ -78,6 +78,111 @@ def _candidate_from_row(row) -> Candidate:
     )
 
 
+def _safe_vendor_profiles(
+    connection,
+    dossier_id: str,
+) -> list[Candidate]:
+    created_at_row = connection.execute(
+        "SELECT created_at FROM dossiers WHERE dossier_id = ?",
+        [dossier_id],
+    ).fetchone()
+    created_at = created_at_row[0] if created_at_row else datetime.now()
+    rows = connection.execute(
+        """
+        WITH payment_stats AS (
+            SELECT vendor_id, count(*) AS payment_count,
+                   coalesce(sum(amount_eur), 0) AS total_paid_eur,
+                   max(payment_date) AS last_payment_date,
+                   list(source_id ORDER BY payment_date DESC, source_id) AS source_ids
+            FROM payments
+            WHERE dossier_id = ?
+            GROUP BY vendor_id
+        ),
+        invoice_stats AS (
+            SELECT vendor_id, count(*) AS invoice_count,
+                   list(source_id ORDER BY booking_date DESC, source_id) AS source_ids
+            FROM vendor_ledger_entries
+            WHERE dossier_id = ? AND amount_eur < 0
+            GROUP BY vendor_id
+        )
+        SELECT v.vendor_id, v.vendor_name, v.source_id,
+               coalesce(p.payment_count, 0), coalesce(p.total_paid_eur, 0),
+               p.last_payment_date, coalesce(i.invoice_count, 0),
+               p.source_ids, i.source_ids
+        FROM vendors v
+        LEFT JOIN payment_stats p ON p.vendor_id = v.vendor_id
+        LEFT JOIN invoice_stats i ON i.vendor_id = v.vendor_id
+        WHERE v.dossier_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM candidates c
+              WHERE c.dossier_id = v.dossier_id
+                AND c.entity_type = 'vendor'
+                AND c.entity_id = v.vendor_id
+          )
+        ORDER BY v.vendor_name, v.vendor_id
+        """,
+        [dossier_id, dossier_id, dossier_id],
+    ).fetchall()
+
+    profiles: list[Candidate] = []
+    for row in rows:
+        (
+            vendor_id,
+            vendor_name,
+            vendor_source_id,
+            payment_count,
+            total_paid_eur,
+            last_payment_date,
+            invoice_count,
+            payment_sources,
+            invoice_sources,
+        ) = row
+        elevated = payment_count >= 10 or total_paid_eur >= 100_000 or invoice_count >= 10
+        risk = "MEDIUM" if elevated else "LOW"
+        status = "MONITORING" if elevated else "CLEARED"
+        evidence_ids = list(
+            dict.fromkeys(
+                [vendor_source_id, *(payment_sources or []), *(invoice_sources or [])]
+            )
+        )[:40]
+        rule_ids = (
+            ["ELEVATED_ACTIVITY", "NO_HARD_CONTROL_BREACH"]
+            if elevated
+            else ["NO_MATERIAL_DETECTOR_SIGNAL", "CONTROL_SCREENING_PASSED"]
+        )
+        profiles.append(
+            Candidate(
+                candidate_id=f"profile:vendor:{vendor_id}",
+                dossier_id=dossier_id,
+                detector="profile_screening",
+                title=(
+                    f"Elevated activity without a hard signal: {vendor_name or vendor_id}"
+                    if elevated
+                    else f"Control-cleared profile: {vendor_name or vendor_id}"
+                ),
+                status=status,
+                risk=risk,
+                entity_type="vendor",
+                entity_id=vendor_id,
+                event_date=last_payment_date,
+                rule_ids=rule_ids,
+                evidence_ids=evidence_ids,
+                calculated_values={
+                    "payment_count": payment_count,
+                    "invoice_count": invoice_count,
+                    "total_eur": float(total_paid_eur),
+                    "profile_basis": (
+                        "Elevated volume; no hard detector match"
+                        if elevated
+                        else "No material detector match"
+                    ),
+                },
+                created_at=created_at,
+            )
+        )
+    return profiles
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -298,6 +403,37 @@ def list_candidates() -> list[Candidate]:
     return [_candidate_from_row(row) for row in rows]
 
 
+@app.get("/api/review-profiles", response_model=list[Candidate])
+def list_review_profiles() -> list[Candidate]:
+    with database_connection(read_only=True) as connection:
+        dossier_row = connection.execute(
+            "SELECT dossier_id FROM dossiers ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        if dossier_row is None:
+            return []
+        dossier_id = dossier_row[0]
+        rows = connection.execute(
+            """
+            SELECT candidate_id, dossier_id, detector, title, status, risk,
+                   entity_type, entity_id, event_date, rule_ids_json,
+                   evidence_ids_json, calculated_values_json, created_at
+            FROM candidates WHERE dossier_id = ?
+            """,
+            [dossier_id],
+        ).fetchall()
+        profiles = [_candidate_from_row(row) for row in rows]
+        profiles.extend(_safe_vendor_profiles(connection, dossier_id))
+    risk_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    return sorted(
+        profiles,
+        key=lambda profile: (
+            risk_order[profile.risk],
+            profile.title.casefold(),
+            profile.candidate_id,
+        ),
+    )
+
+
 @app.get("/api/candidates/{candidate_id}", response_model=CandidateDetail)
 def candidate_detail(candidate_id: str) -> CandidateDetail:
     with database_connection(read_only=True) as connection:
@@ -311,8 +447,20 @@ def candidate_detail(candidate_id: str) -> CandidateDetail:
             [candidate_id],
         ).fetchone()
         if row is None:
-            raise HTTPException(status_code=404, detail="Candidate not found")
-        candidate = _candidate_from_row(row)
+            dossier_row = connection.execute(
+                "SELECT dossier_id FROM dossiers ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            safe_profiles = (
+                _safe_vendor_profiles(connection, dossier_row[0]) if dossier_row else []
+            )
+            candidate = next(
+                (profile for profile in safe_profiles if profile.candidate_id == candidate_id),
+                None,
+            )
+            if candidate is None:
+                raise HTTPException(status_code=404, detail="Candidate not found")
+        else:
+            candidate = _candidate_from_row(row)
         evidence_map = fetch_evidence(connection, candidate.evidence_ids)
         evidence: list[Evidence] = [
             evidence_map[source_id]

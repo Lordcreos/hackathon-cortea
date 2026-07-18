@@ -6,7 +6,14 @@ from pydantic import BaseModel, Field
 
 
 SourceType = Literal["pdf", "xlsx", "csv", "txt", "docx", "xml"]
-CandidateStatus = Literal["NEW", "INVESTIGATING", "PROMOTED", "REJECTED"]
+CandidateStatus = Literal[
+    "NEW",
+    "INVESTIGATING",
+    "PROMOTED",
+    "REJECTED",
+    "MONITORING",
+    "CLEARED",
+]
 FindingStatus = Literal["INDICATION", "CORROBORATED", "PROVEN", "REJECTED"]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH"]
 

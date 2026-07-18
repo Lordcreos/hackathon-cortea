@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import type { BootstrapResult, JobEvent, ProcessingJob } from "@/lib/api";
+import type { BootstrapResult, ProcessingJob } from "@/lib/api";
 
 type StageId =
   | "file_upload"
@@ -62,15 +61,6 @@ const stages: Stage[] = [
     detail: "Adds final evidence coverage, serializes reusable results and prepares the dossier for review.",
     source: "Risk profiles",
   },
-];
-
-const positions = [
-  { gridColumn: 1, gridRow: 1 },
-  { gridColumn: 2, gridRow: 1 },
-  { gridColumn: 3, gridRow: 1 },
-  { gridColumn: 3, gridRow: 2 },
-  { gridColumn: 2, gridRow: 2 },
-  { gridColumn: 1, gridRow: 2 },
 ];
 
 function StageIcon({ id }: { id: StageId }) {
@@ -152,235 +142,48 @@ function stateLabel(state: ReturnType<typeof stageState>) {
   return "Waiting";
 }
 
-function resultFacts(stageId: StageId, result: BootstrapResult | null) {
-  if (!result) return [];
-  if (stageId === "file_upload" || stageId === "file_mapping") {
-    return [{ label: "Documents", value: result.documents_loaded }];
-  }
-  if (stageId === "entities_extracting") {
-    return [
-      { label: "Vendors", value: result.vendors_loaded },
-      { label: "Payments", value: result.payments_loaded },
-    ];
-  }
-  if (stageId === "building_profiles" || stageId === "profile_enrichment") {
-    return [{ label: "Candidates", value: result.candidates_created }];
-  }
-  return [];
-}
-
-function metricFacts(events: JobEvent[]) {
-  const metrics = events.reduce<Record<string, number>>(
-    (current, event) => ({ ...current, ...(event.metrics ?? {}) }),
-    {},
-  );
-  return Object.entries(metrics).map(([label, value]) => ({
-    label: label.replaceAll("_", " "),
-    value,
-  }));
-}
-
 export function ProcessingFlow({ job }: { job: ProcessingJob<BootstrapResult> }) {
   const currentIndex = Math.max(
     0,
     stages.findIndex((stage) => stage.id === job.current_stage),
   );
-  const [collapsed, setCollapsed] = useState(false);
-  const [selectedStageId, setSelectedStageId] = useState<StageId | null>(
-    stages[currentIndex]?.id ?? "file_upload",
-  );
-
-  useEffect(() => {
-    const activeStage = stages.find((stage) => stage.id === job.current_stage);
-    if (activeStage) setSelectedStageId(activeStage.id);
-  }, [job.current_stage]);
-
-  const selectedIndex = stages.findIndex((stage) => stage.id === selectedStageId);
-  const selectedStage = stages[selectedIndex] ?? stages[currentIndex] ?? stages[0];
-  const selectedState = stageState(selectedIndex, currentIndex, job.status);
-  const selectedEvents = useMemo(
-    () => job.events.filter((event) => event.stage === selectedStage.id),
-    [job.events, selectedStage.id],
-  );
-  const selectedFacts = [
-    ...resultFacts(selectedStage.id, job.result),
-    ...metricFacts(selectedEvents),
-  ].filter(
-    (fact, index, all) =>
-      all.findIndex(
-        (candidate) => candidate.label.toLowerCase() === fact.label.toLowerCase(),
-      ) === index,
-  );
 
   return (
-    <section
-      className={`processing-flow${collapsed ? " processing-flow--collapsed" : ""}`}
-      aria-live="polite"
-    >
+    <section className="processing-flow processing-flow--simple" aria-live="polite">
       <div className="processing-flow__header">
         <div>
           <div className="eyebrow">Backend pipeline · {job.status}</div>
           <h2>{job.message}</h2>
         </div>
-        <div className="processing-flow__controls">
-          <strong>{job.progress}%</strong>
-          <button
-            aria-expanded={!collapsed}
-            aria-label={collapsed ? "Expand processing map" : "Collapse processing map"}
-            onClick={() => setCollapsed((value) => !value)}
-            type="button"
+        <div className="processing-flow__summary">
+          <strong
+            className="processing-flow__percentage"
+            style={{ color: `hsl(${8 + job.progress * 0.82} 82% 36%)` }}
           >
-            {collapsed ? "Open map" : "Collapse map"}
-            <span aria-hidden="true">{collapsed ? "+" : "−"}</span>
-          </button>
+            {job.progress}%
+          </strong>
+          {job.result && <span className="processing-flow__ready">Ready</span>}
         </div>
       </div>
 
-      <div className="progress-track"><span style={{ width: `${job.progress}%` }} /></div>
-
-      {collapsed ? (
-        <div className="pipeline-compact" aria-label="Processing stages">
-          {stages.map((stage, index) => {
-            const state = stageState(index, currentIndex, job.status);
-            return (
-              <button
-                className={`pipeline-compact__stage pipeline-compact__stage--${state}`}
-                key={stage.id}
-                onClick={() => {
-                  setSelectedStageId(stage.id);
-                  setCollapsed(false);
-                }}
-                title={`${stage.label}: ${stateLabel(state)}`}
-                type="button"
-              >
-                <span>{state === "complete" ? "✓" : index + 1}</span>
+      <div className="pipeline-stages" aria-label="Processing stages">
+        {stages.map((stage, index) => {
+          const state = stageState(index, currentIndex, job.status);
+          return (
+            <article className={`pipeline-stage pipeline-stage--${state}`} key={stage.id}>
+              <span className="pipeline-stage__icon"><StageIcon id={stage.id} /></span>
+              <span className="pipeline-stage__copy">
+                <small>{stateLabel(state)}</small>
                 <strong>{stage.label}</strong>
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-        <>
-          <div className="pipeline-graph" aria-label="Interactive processing map">
-            <div className="pipeline-graph__legend">
-              <span><i className="pipeline-key pipeline-key--active" /> Processing</span>
-              <span><i className="pipeline-key pipeline-key--complete" /> Complete</span>
-              <span><i className="pipeline-key" /> Waiting</span>
-            </div>
-            <div className="pipeline-graph__canvas">
-              <svg
-                aria-hidden="true"
-                className="pipeline-graph__route"
-                preserveAspectRatio="none"
-                viewBox="0 0 1000 450"
-              >
-                <path d="M160 112 H840 V338 H160" pathLength="100" />
-                <path
-                  className="pipeline-graph__route-progress"
-                  d="M160 112 H840 V338 H160"
-                  pathLength="100"
-                  style={{ strokeDasharray: `${job.progress} 100` }}
-                />
-              </svg>
-
-              {stages.map((stage, index) => {
-                const state = stageState(index, currentIndex, job.status);
-                const selected = stage.id === selectedStageId;
-                const stageEvents = job.events.filter((event) => event.stage === stage.id);
-                const latestStageEvent = stageEvents.at(-1);
-                return (
-                  <button
-                    aria-expanded={selected}
-                    className={`pipeline-node pipeline-node--${state}${selected ? " pipeline-node--selected" : ""}`}
-                    key={stage.id}
-                    onClick={() =>
-                      setSelectedStageId((current) => current === stage.id ? null : stage.id)
-                    }
-                    style={positions[index]}
-                    type="button"
-                  >
-                    <span className="pipeline-node__step">
-                      {state === "complete" ? "✓" : String(index + 1).padStart(2, "0")}
-                    </span>
-                    <span className="pipeline-node__icon"><StageIcon id={stage.id} /></span>
-                    <span className="pipeline-node__copy">
-                      <small>{stateLabel(state)}</small>
-                      <strong>{stage.label}</strong>
-                      <em>{stage.description}</em>
-                    </span>
-                    <span className="pipeline-node__expand" aria-hidden="true">
-                      {selected ? "−" : "+"}
-                    </span>
-                    {selected && (
-                      <span className="pipeline-node__inline-detail">
-                        <span>
-                          <small>Latest backend output</small>
-                          <strong>{latestStageEvent?.message ?? "Waiting for this stage to start"}</strong>
-                        </span>
-                        <span>
-                          <small>Input lineage</small>
-                          <strong>{stage.source}</strong>
-                        </span>
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {selectedStageId ? <div className={`pipeline-inspector pipeline-inspector--${selectedState}`}>
-            <div className="pipeline-inspector__heading">
-              <span><StageIcon id={selectedStage.id} /></span>
-              <div>
-                <small>Stage {selectedIndex + 1} of {stages.length} · {stateLabel(selectedState)}</small>
-                <h3>{selectedStage.label}</h3>
-                <p>{selectedStage.detail}</p>
-              </div>
-            </div>
-            <div className="pipeline-inspector__data">
-              <div>
-                <small>Input lineage</small>
-                <strong>{selectedStage.source}</strong>
-              </div>
-              <div>
-                <small>Backend events</small>
-                <strong>{selectedEvents.length}</strong>
-              </div>
-              {selectedFacts.map((fact) => (
-                <div key={fact.label}>
-                  <small>{fact.label}</small>
-                  <strong>{fact.value}</strong>
-                </div>
-              ))}
-            </div>
-            <div className="pipeline-inspector__events">
-              {selectedEvents.length ? selectedEvents.slice(-3).reverse().map((event, index) => (
-                <div key={`${event.timestamp}-${index}`}>
-                  <span />
-                  <p>
-                    <strong>{event.message}</strong>
-                    <small>{new Date(event.timestamp).toLocaleTimeString()}</small>
-                  </p>
-                </div>
-              )) : (
-                <p className="pipeline-inspector__empty">This stage has not emitted a backend event yet.</p>
-              )}
-            </div>
-          </div> : null}
-        </>
-      )}
-
-      <div className="pipeline-footer">
-        {job.result && (
-          <div className="pipeline-result">
-            <strong>{job.result.cached ? "Reused existing data" : "New data prepared"}</strong>
-            <span>{job.result.documents_loaded} documents</span>
-            <span>{job.result.payments_loaded} payments</span>
-            <span>{job.result.candidates_created} candidates</span>
-          </div>
-        )}
+              </span>
+              <span className="pipeline-stage__state" aria-hidden="true">
+                {state === "complete" ? "✓" : String(index + 1).padStart(2, "0")}
+              </span>
+            </article>
+          );
+        })}
       </div>
+
       {job.error && <div className="pipeline-error">{job.error}</div>}
     </section>
   );

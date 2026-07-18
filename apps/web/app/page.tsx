@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { EvidencePanel } from "@/components/evidence-panel";
 import {
@@ -35,11 +35,18 @@ const eur = new Intl.NumberFormat("en-DE", {
   maximumFractionDigits: 0,
 });
 
+type RiskFilter = "ALL" | "SAFE" | Candidate["risk"];
+const PROFILE_PAGE_SIZE = 15;
+
 export default function Home() {
   const [summary, setSummary] = useState<AuditSummary>(emptySummary);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [profiles, setProfiles] = useState<Candidate[]>([]);
+  const [riskFilter, setRiskFilter] = useState<RiskFilter>("ALL");
+  const [profileSearch, setProfileSearch] = useState("");
+  const [profilePage, setProfilePage] = useState(1);
   const [selected, setSelected] = useState<CandidateDetail | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [sessionReady, setSessionReady] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [finding, setFinding] = useState<Finding | null>(null);
@@ -54,18 +61,21 @@ export default function Home() {
 
   const refresh = useCallback(async () => {
     try {
-      const [nextSummary, nextCandidates] = await Promise.all([api.summary(), api.candidates()]);
+      const [nextSummary, nextCandidates, nextProfiles] = await Promise.all([
+        api.summary(),
+        api.candidates(),
+        api.reviewProfiles(),
+      ]);
       setSummary(nextSummary);
       setCandidates(nextCandidates);
+      setProfiles(nextProfiles);
       setError(null);
+      return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not reach the audit API");
-    } finally {
-      setLoading(false);
+      return false;
     }
   }, []);
-
-  useEffect(() => { void refresh(); }, [refresh]);
 
   async function waitForIngestion(initial: ProcessingJob<BootstrapResult>) {
     let job = initial;
@@ -83,6 +93,10 @@ export default function Home() {
 
   async function bootstrap() {
     setBootstrapping(true);
+    setSessionReady(false);
+    setSummary(emptySummary);
+    setCandidates([]);
+    setProfiles([]);
     setError(null);
     setIngestionJob(null);
     setClientActivity({
@@ -99,7 +113,7 @@ export default function Home() {
       setUploadSummary(
         `${result.cached ? "Reused" : "Prepared"} ${result.documents_loaded} documents · ${result.candidates_created} candidates`,
       );
-      await refresh();
+      setSessionReady(await refresh());
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Dossier ingestion failed");
       setClientActivity(null);
@@ -125,8 +139,12 @@ export default function Home() {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
     setUploading(true);
+    setSessionReady(false);
+    setSummary(emptySummary);
+    setCandidates([]);
     setError(null);
     setUploadSummary(null);
+    setProfiles([]);
     setSelected(null);
     setFinding(null);
     setIngestionJob(null);
@@ -163,7 +181,7 @@ export default function Home() {
       setUploadSummary(
         `${result.cached ? "Reused unchanged dossier" : "New dossier analyzed"} · ${result.documents_loaded} documents · ${result.candidates_created} fraud candidates`,
       );
-      await refresh();
+      setSessionReady(await refresh());
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Document upload failed");
       setClientActivity(null);
@@ -212,6 +230,56 @@ export default function Home() {
     (total, candidate) => total + Number(candidate.calculated_values.total_eur ?? 0),
     0,
   );
+  const profileCounts = useMemo(() => ({
+    ALL: profiles.length,
+    HIGH: profiles.filter((profile) => profile.risk === "HIGH").length,
+    MEDIUM: profiles.filter((profile) => profile.risk === "MEDIUM").length,
+    LOW: profiles.filter((profile) => profile.risk === "LOW").length,
+    SAFE: profiles.filter((profile) => profile.risk !== "HIGH").length,
+  }), [profiles]);
+  const filteredProfiles = useMemo(() => {
+    const query = profileSearch.trim().toLocaleLowerCase();
+    return profiles.filter((profile) => {
+      const matchesRisk = riskFilter === "ALL"
+        || (riskFilter === "SAFE" && profile.risk !== "HIGH")
+        || profile.risk === riskFilter;
+      if (!matchesRisk) return false;
+      if (!query) return true;
+      return [
+        profile.title,
+        profile.entity_id,
+        profile.entity_type,
+        profile.detector,
+        profile.risk,
+        profile.status,
+      ].some((value) => value.toLocaleLowerCase().includes(query));
+    });
+  }, [profileSearch, profiles, riskFilter]);
+  const profilePageCount = Math.max(1, Math.ceil(filteredProfiles.length / PROFILE_PAGE_SIZE));
+  const paginatedProfiles = useMemo(() => {
+    const start = (profilePage - 1) * PROFILE_PAGE_SIZE;
+    return filteredProfiles.slice(start, start + PROFILE_PAGE_SIZE);
+  }, [filteredProfiles, profilePage]);
+  const visibleProfilePages = useMemo(() => {
+    const length = Math.min(5, profilePageCount);
+    const start = Math.max(1, Math.min(profilePage - 2, profilePageCount - length + 1));
+    return Array.from({ length }, (_, index) => start + index);
+  }, [profilePage, profilePageCount]);
+  const firstVisibleProfile = filteredProfiles.length
+    ? (profilePage - 1) * PROFILE_PAGE_SIZE + 1
+    : 0;
+  const lastVisibleProfile = Math.min(
+    profilePage * PROFILE_PAGE_SIZE,
+    filteredProfiles.length,
+  );
+
+  useEffect(() => {
+    setProfilePage(1);
+  }, [profileSearch, riskFilter]);
+
+  useEffect(() => {
+    setProfilePage((current) => Math.min(current, profilePageCount));
+  }, [profilePageCount]);
   const backendBusy = uploading || bootstrapping || investigating;
 
   return (
@@ -274,21 +342,74 @@ export default function Home() {
 
       {error && <div className="error-banner"><strong>API error</strong><span>{error}</span></div>}
 
-      <section className="metrics" aria-label="Audit metrics">
-        <MetricCard label="Source documents" value={loading ? "—" : summary.document_count} detail="Inventory with SHA-256" />
-        <MetricCard label="Payments tested" value={loading ? "—" : summary.payment_count} detail="Creditor payment population" />
-        <MetricCard label="Candidates" value={loading ? "—" : summary.candidate_count} detail="Require agent investigation" tone="risk" />
-        <MetricCard label="Exposure" value={loading ? "—" : eur.format(totalExposure)} detail="Candidate cash movements" tone="risk" />
-      </section>
+      {sessionReady && (
+        <>
+          <section className="metrics" aria-label="Audit metrics">
+            <MetricCard label="Source documents" value={summary.document_count} detail="Inventory with SHA-256" />
+            <MetricCard label="Payments tested" value={summary.payment_count} detail="Creditor payment population" />
+            <MetricCard label="Candidates" value={summary.candidate_count} detail="Require agent investigation" tone="risk" />
+            <MetricCard label="Exposure" value={eur.format(totalExposure)} detail="Candidate cash movements" tone="risk" />
+          </section>
 
-      <section className="workspace" id="investigations">
+          <section className="workspace" id="investigations">
         <div className="section-heading">
           <div>
-            <div className="eyebrow">Investigation queue</div>
-            <h2>Audit candidates</h2>
+            <div className="eyebrow">Risk and control profiles</div>
+            <h2>Audit profiles</h2>
           </div>
           <div className="detector-status">
             <span>{summary.detectors_run.length || 0}</span> detectors reporting
+          </div>
+        </div>
+
+        <div className="profile-filters" aria-label="Filter audit profiles by risk">
+          {([
+            ["ALL", "All profiles"],
+            ["HIGH", "High risk"],
+            ["MEDIUM", "Medium"],
+            ["LOW", "Low"],
+            ["SAFE", "Safe · Low + Medium"],
+          ] as const).map(([value, label]) => (
+            <button
+              aria-pressed={riskFilter === value}
+              className={`profile-filter profile-filter--${value.toLowerCase()}${riskFilter === value ? " profile-filter--active" : ""}`}
+              key={value}
+              onClick={() => setRiskFilter(value)}
+              type="button"
+            >
+              <span>{label}</span>
+              <strong>{profileCounts[value]}</strong>
+            </button>
+          ))}
+        </div>
+
+        <div className="profile-tools">
+          <label className="profile-search">
+            <span>Search profiles</span>
+            <div>
+              <span aria-hidden="true">⌕</span>
+              <input
+                aria-label="Search audit profiles"
+                onChange={(event) => setProfileSearch(event.target.value)}
+                placeholder="Vendor, entity, detector, status…"
+                type="search"
+                value={profileSearch}
+              />
+              {profileSearch && (
+                <button
+                  aria-label="Clear profile search"
+                  onClick={() => setProfileSearch("")}
+                  type="button"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          </label>
+          <div className="profile-results" aria-live="polite">
+            <strong>{filteredProfiles.length}</strong>
+            <span>matching profiles</span>
+            <small>Showing {firstVisibleProfile}–{lastVisibleProfile}</small>
           </div>
         </div>
 
@@ -296,15 +417,26 @@ export default function Home() {
           <div className="candidate-table__head">
             <span>Risk</span><span>Case</span><span>Entity</span><span>Date</span><span>Exposure</span><span>Evidence</span><span />
           </div>
-          {!summary.dossier_loaded && !loading && (
+          {!summary.dossier_loaded && (
             <div className="empty-state">
               <div className="empty-state__icon">⌁</div>
               <h3>No dossier loaded</h3>
               <p>Load the practice dossier to normalize transactions and run the first audit test.</p>
             </div>
           )}
-          {candidates.map((candidate) => (
-            <button className="candidate-row" key={candidate.candidate_id} onClick={() => openCandidate(candidate.candidate_id)}>
+          {summary.dossier_loaded && filteredProfiles.length === 0 && (
+            <div className="empty-state empty-state--filter">
+              <div className="empty-state__icon">✓</div>
+              <h3>No matching profiles</h3>
+              <p>Try another risk filter or clear the search term.</p>
+            </div>
+          )}
+          {paginatedProfiles.map((candidate) => (
+            <button
+              className={`candidate-row${candidate.risk !== "HIGH" ? " candidate-row--safe" : ""}`}
+              key={candidate.candidate_id}
+              onClick={() => openCandidate(candidate.candidate_id)}
+            >
               <span><b className={`risk-pill risk-pill--${candidate.risk.toLowerCase()}`}>{candidate.risk}</b></span>
               <span className="case-title"><strong>{candidate.title}</strong><small>{candidate.detector.replaceAll("_", " ")}</small></span>
               <span><code>{candidate.entity_type}:{candidate.entity_id}</code></span>
@@ -315,7 +447,42 @@ export default function Home() {
             </button>
           ))}
         </div>
-      </section>
+
+        {filteredProfiles.length > 0 && (
+          <nav className="profile-pagination" aria-label="Audit profile pages">
+            <button
+              disabled={profilePage === 1}
+              onClick={() => setProfilePage((page) => Math.max(1, page - 1))}
+              type="button"
+            >
+              ← Previous
+            </button>
+            <div>
+              {visibleProfilePages.map((page) => (
+                <button
+                  aria-current={profilePage === page ? "page" : undefined}
+                  className={profilePage === page ? "profile-pagination__active" : ""}
+                  key={page}
+                  onClick={() => setProfilePage(page)}
+                  type="button"
+                >
+                  {page}
+                </button>
+              ))}
+            </div>
+            <span>Page {profilePage} of {profilePageCount}</span>
+            <button
+              disabled={profilePage === profilePageCount}
+              onClick={() => setProfilePage((page) => Math.min(profilePageCount, page + 1))}
+              type="button"
+            >
+              Next →
+            </button>
+          </nav>
+        )}
+          </section>
+        </>
+      )}
 
       <section className="agent-strip" id="agents">
         <div>

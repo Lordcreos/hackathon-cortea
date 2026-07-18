@@ -13,7 +13,7 @@ export type Candidate = {
   dossier_id: string;
   detector: string;
   title: string;
-  status: "NEW" | "INVESTIGATING" | "PROMOTED" | "REJECTED";
+  status: "NEW" | "INVESTIGATING" | "PROMOTED" | "REJECTED" | "MONITORING" | "CLEARED";
   risk: "LOW" | "MEDIUM" | "HIGH";
   entity_type: string;
   entity_id: string;
@@ -159,6 +159,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   summary: () => request<AuditSummary>("/api/summary"),
   candidates: () => request<Candidate[]>("/api/candidates"),
+  reviewProfiles: () => request<Candidate[]>("/api/review-profiles"),
   candidate: (id: string) => request<CandidateDetail>(`/api/candidates/${id}`),
   evidence: (id: string) => request<Evidence>(`/api/evidence/${encodeURIComponent(id)}`),
   evidencePreview: (id: string) =>
